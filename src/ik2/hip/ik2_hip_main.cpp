@@ -383,6 +383,29 @@ int sample(const float* row, int V, const mm3::sample::Req& r, const std::vector
     return mm3::sample::draw(mm3::sample::dist_c(std::move(c), {}, {}, r, hist), rng);
 }
 
+// A prompt's own result, kept a conversation: its length, the logit bias it was read with, the token after it and -
+// when its request sampled - its last row's logits.  The same prompt again (a retry, another answer asked for) while
+// the context still has the saved position at the prompt's end reads nothing: by the saved chunk starts alone it
+// would read the prompt's last chunk again (one token at least - its logits start the answer).
+// IK2_HIP_FIRST_OLD=1: as before
+struct First {
+    size_t n = 0;
+    int top = -1;
+    std::vector<std::pair<int, float>> bias;
+    std::vector<float> lg;
+    bool holds(size_t n_, const std::vector<std::pair<int, float>>& b, bool want_lg) const {
+        static const bool off = std::getenv("IK2_HIP_FIRST_OLD") && std::atoi(std::getenv("IK2_HIP_FIRST_OLD")) != 0;
+        return !off && n > 0 && n == n_ && top >= 0 && bias == b && (!want_lg || !lg.empty());
+    }
+    void keep(size_t n_, const std::vector<std::pair<int, float>>& b, int t, const std::vector<float>* l) {
+        n = n_;
+        top = t;
+        bias = b;
+        if (l == nullptr) lg.clear();
+        else if (l != &lg) lg = *l;
+    }
+};
+
 // ---- drafting (the DSpark drafter, Model::draft): a round reads the token in hand and k drafts in one window, keeps the
 // drafts the model agrees with and gives the token after them ----------------------------------------------------------
 // The window: k maximizes the tokens a millisecond the round is expected to commit, (1 + sum_i prod_{j<=i} p_j) /
@@ -884,6 +907,7 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
     Lines lines;
     lines.start();
     std::vector<int> held;   // the tokens the context holds
+    First first;
     std::vector<float> lg((size_t) m.vocab());
     unsigned long long counter = 0;
     std::string err;
@@ -936,10 +960,15 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
         }
         // the longest prefix the context holds (one token at least is read: its logits start the answer), then the
         // latest saved position at or before it - the tokens from there are read again
+        // (the prompt as it was last read: nothing is read, see First)
+        const bool want_lg = r.temperature > 0.0f || mm3::sample::penalised(r);
         size_t lcp = 0;
-        while (lcp < held.size() && lcp < n - 1 && held[lcp] == r.ids[lcp]) ++lcp;
-        const size_t from = (size_t) m.rewind((int64_t) lcp);
+        while (lcp < held.size() && lcp < n && held[lcp] == r.ids[lcp]) ++lcp;
+        const bool again = lcp == n && first.holds(n, bias, want_lg) && (size_t) m.rewind((int64_t) n) == n;
+        const size_t from = again ? n : (size_t) m.rewind((int64_t) std::min(lcp, n - 1));
         held.resize(from);
+        const First was = again ? first : First();
+        first.n = 0;
         const double t0 = now_s();
         auto pp = [&](size_t read) {
             const double ms = (now_s() - t0) * 1e3;
@@ -947,7 +976,6 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
             std::fflush(stdout);
         };
         pp(from);
-        const bool want_lg = r.temperature > 0.0f || mm3::sample::penalised(r);
         bool ok = true, cancel = false;
         if (n - from <= (size_t) short_n) {
             for (size_t i = from; i < n && ok && !cancel; ++i) {
@@ -989,7 +1017,9 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
         if (dr.on) m.set_draft_cum(dr.fixed_k > 0 ? 0.0f : dr.cal ? cum * cum : cum);   // (calibrated: the window decides past a lower floor)
         // the answer's first token from the prompt's last row; then rounds: the token in hand read (with drafts, when
         // the drafter has some worth a window), the tokens after it given out
-        int tok = want_lg ? sample(lg.data(), m.vocab(), r, held, rng) : m.top();
+        if (again && want_lg) lg = was.lg;
+        first.keep(n, bias, again ? was.top : m.top(), want_lg ? &lg : again ? &was.lg : nullptr);
+        int tok = want_lg ? sample(lg.data(), m.vocab(), r, held, rng) : first.top;
         bool more = r.max_new > 0;
         auto emit = [&](int t) {   // false: the answer ends with it
             std::printf("T %d\n", t);
@@ -1157,6 +1187,7 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
     std::vector<long long> seq_rid((size_t) N, -1);
     std::vector<uint64_t> seq_used((size_t) N, 0);
     const bool slot_old = std::getenv("IK2_HIP_SLOT_OLD") && std::atoi(std::getenv("IK2_HIP_SLOT_OLD")) != 0;
+    std::vector<First> first((size_t) N);
     std::vector<Drafting> dr((size_t) N);
     for (Drafting& d : dr) {
         d.on = m.dspark() && drafting;
@@ -1267,19 +1298,24 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
         std::vector<int>& h = held[(size_t) a.seq];
         const size_t n = a.r.ids.size();
         bool ok = m.bind(a.seq, err) && m.set_logit_bias(a.bias, err);
+        a.want_lg = a.r.temperature > 0.0f || mm3::sample::penalised(a.r);
+        First& fr = first[(size_t) a.seq];
+        bool again = false;   // (the prompt as it was last read here: nothing to read, see First)
         size_t lcp = 0;
         if (ok) {
-            while (lcp < h.size() && lcp < n - 1 && h[lcp] == a.r.ids[lcp]) ++lcp;
-            a.from = (size_t) m.rewind((int64_t) lcp);
+            while (lcp < h.size() && lcp < n && h[lcp] == a.r.ids[lcp]) ++lcp;
+            again = lcp == n && fr.holds(n, a.bias, a.want_lg) && (size_t) m.rewind((int64_t) n) == n;
+            a.from = again ? n : (size_t) m.rewind((int64_t) std::min(lcp, n - 1));
             h.resize(a.from);
         }
+        const First was = again ? fr : First();
+        fr.n = 0;
         auto pp = [&](size_t read) {
             const double ms = (now_s() - a.t0) * 1e3;
             std::printf("PP %lld %zu %zu %.1f %.1f %zu\n", a.rid, read, n, ms,
                         ms > 0 ? 1e3 * (double) (read - a.from) / ms : 0.0, a.from);
             std::fflush(stdout);
         };
-        a.want_lg = a.r.temperature > 0.0f || mm3::sample::penalised(a.r);
         bool cancel = false;
         if (ok) {
             pp(a.from);
@@ -1321,7 +1357,9 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
         a.spec = d.on && (a.r.spec < 0 ? spec_default : a.r.spec != 0);
         a.cpu0 = st.cpu_experts;
         a.ex0 = st.experts;
-        a.tok = a.want_lg ? sample(lg.data(), V, a.r, h, a.rng) : m.top();
+        if (again && a.want_lg) lg = was.lg;
+        fr.keep(n, a.bias, again ? was.top : m.top(), a.want_lg ? &lg : again ? &was.lg : nullptr);
+        a.tok = a.want_lg ? sample(lg.data(), V, a.r, h, a.rng) : fr.top;
         if (a.r.max_new <= 0 || !emit(a, a.tok)) done_line(a);
     };
     // the end of an answer before its token in hand is read: the context holds it as given out
