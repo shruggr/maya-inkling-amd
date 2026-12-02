@@ -1156,6 +1156,7 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
     std::vector<std::vector<int>> held((size_t) N);
     std::vector<long long> seq_rid((size_t) N, -1);
     std::vector<uint64_t> seq_used((size_t) N, 0);
+    const bool slot_old = std::getenv("IK2_HIP_SLOT_OLD") && std::atoi(std::getenv("IK2_HIP_SLOT_OLD")) != 0;
     std::vector<Drafting> dr((size_t) N);
     for (Drafting& d : dr) {
         d.on = m.dspark() && drafting;
@@ -1233,16 +1234,21 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
             std::fflush(stdout);
             return true;
         }
+        // The idle conversation to take: each idle one's tokens shared with the request (kept, not read again) against
+        // its tokens past them (thrown away, read again if that conversation comes back) - the best balance, ties to the
+        // least recently used.  An empty conversation (0 - 0) so beats overwriting a long one that shares only the
+        // template's first tokens or a common system prompt.  IK2_HIP_SLOT_OLD=1: the most tokens shared, as before.
         int best = -1;
-        size_t best_l = 0;
-        for (int s2 = 0; s2 < N; ++s2) {   // (the idle one sharing the most; ties: the least recently used)
+        long long best_v = 0;
+        for (int s2 = 0; s2 < N; ++s2) {
             if (seq_rid[(size_t) s2] >= 0) continue;
             size_t l2 = 0;
             const std::vector<int>& h = held[(size_t) s2];
             while (l2 < h.size() && l2 < n - 1 && h[l2] == a->r.ids[l2]) ++l2;
-            if (best < 0 || l2 > best_l || (l2 == best_l && seq_used[(size_t) s2] < seq_used[(size_t) best])) {
+            const long long v = slot_old ? (long long) l2 : (long long) l2 - (long long) (h.size() - l2);
+            if (best < 0 || v > best_v || (v == best_v && seq_used[(size_t) s2] < seq_used[(size_t) best])) {
                 best = s2;
-                best_l = l2;
+                best_v = v;
             }
         }
         if (best < 0) return false;
