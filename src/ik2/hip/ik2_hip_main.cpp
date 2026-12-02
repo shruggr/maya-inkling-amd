@@ -1938,6 +1938,7 @@ int main(int argc, char** argv) {
         const std::vector<int>& A = rf.prompt;
         std::vector<float> lw((size_t) model.vocab()), lc((size_t) model.vocab());
         int bad = 0;
+        const bool by_pos = std::getenv("IK2_HIP_PF_BY_POS") && std::atoi(std::getenv("IK2_HIP_PF_BY_POS")) != 0;
         auto run = [&](const char* what, size_t keep, size_t tail, int decode, bool exact) {
             std::vector<int> B(A.begin(), A.begin() + (long) std::min(keep, A.size()));
             model.reset();
@@ -1966,9 +1967,10 @@ int main(int argc, char** argv) {
             }
             const double c = dot / std::sqrt(a2 * b2);
             // (exact means: the shared prefix was read by the prompt path and B resumes at one of its chunks' starts -
-            //  then the same chunks follow as in the cold read, only rounding is left: 0.9999; otherwise the two differ
-            //  in their arithmetic's order)
-            const bool ok = topw == model.top() && (c >= 0.9999 || !exact);
+            //  then, with the chunks by the positions (IK2_HIP_PF_BY_POS=1), the same chunks follow as in the cold
+            //  read, only rounding is left: 0.9999; otherwise - and by the default, the chunks by the number of new
+            //  tokens: the resumed read is cut anew - the two differ in their arithmetic's order)
+            const bool ok = topw == model.top() && (c >= 0.9999 || !exact || !by_pos);
             bad += !ok;
             std::printf("%s: A %zu tokens (+%d decoded), B %zu tokens sharing %zu: resumed at %lld (%zu read again, %.2f s; "
                         "cold %.2f s), next token %d / cold %d, logits cosine %.6f - %s\n",

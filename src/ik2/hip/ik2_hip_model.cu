@@ -378,6 +378,12 @@ struct Model::Impl {
         int pf_prefetch = 24;   // (prefetch: RAM experts a layer copied ahead, IK2_HIP_PF_PREFETCH; 0: none)
         int pf_small_chunk = 0;           // (prompt: the chunk below pf_small_until, IK2_HIP_PF_SMALL_CHUNK; 0: none)
         int64_t pf_small_until = 8192;    // (IK2_HIP_PF_SMALL_UNTIL)
+        // the prompt's chunks by the number of new tokens (prompt(), chunks_by_n): two equal chunks from pf_n2 new
+        // tokens, three from pf_n3, four from pf_n4 (IK2_HIP_PF_N2 / _N3 / _N4), more once four would pass the chunk
+        // size; a chunk start is a saved position when it is pf_snap_min tokens or more past the last one
+        // (IK2_HIP_PF_SNAP_MIN).  IK2_HIP_PF_BY_POS=1: every prompt's chunks by the positions alone, as before
+        bool pf_by_n = true;
+        int pf_n2 = 96, pf_n3 = 1000, pf_n4 = 5000, pf_snap_min = 256;
         bool attn_p16 = true;   // (the prompt attention's softmax writes F16 itself; IK2_HIP_ATTN_P16_OLD: + to_f16)
         int kv_sim = 0;          // (tests, IK2_HIP_KV_SIM: an 8-bit cache's rounding in the global layers' rows)
         bool attn_mma = false;   // (IK2_HIP_ATTN_MMA=1: the global layers' decode attention on the matrix cores)
@@ -408,6 +414,11 @@ struct Model::Impl {
         tn.pf_prefetch = (int) env_d("IK2_HIP_PF_PREFETCH", 24, 0, 384);
         tn.pf_small_chunk = (int) env_d("IK2_HIP_PF_SMALL_CHUNK", 0, 0, 1 << 20);
         tn.pf_small_until = (int64_t) env_d("IK2_HIP_PF_SMALL_UNTIL", 8192, 0, 1e12);
+        tn.pf_by_n = env_d("IK2_HIP_PF_BY_POS", 0, 0, 1) == 0;
+        tn.pf_n2 = (int) env_d("IK2_HIP_PF_N2", 96, 2, 1 << 30);
+        tn.pf_n3 = (int) env_d("IK2_HIP_PF_N3", 1000, 3, 1 << 30);
+        tn.pf_n4 = (int) env_d("IK2_HIP_PF_N4", 5000, 4, 1 << 30);
+        tn.pf_snap_min = (int) env_d("IK2_HIP_PF_SNAP_MIN", 256, 1, 1 << 30);
         tn.attn_p16 = std::getenv("IK2_HIP_ATTN_P16_OLD") == nullptr;
         tn.attn_tbl = env_d("IK2_HIP_ATTN_OWN_TBL", 0, 0, 1) != 0;
         tn.attn_flash = env_d("IK2_HIP_ATTN_FLASH", 0, 0, 1) != 0;
@@ -1159,6 +1170,12 @@ struct Model::Impl {
             ~Keep() { r = v; }
         } keep_sc{tn.pf_small_chunk, tn.pf_small_chunk};
         tn.pf_small_chunk = 0;
+        struct KeepB {   // (... and the chunks by the number of new tokens)
+            bool& r;
+            bool v;
+            ~KeepB() { r = v; }
+        } keep_bn{tn.pf_by_n, tn.pf_by_n};
+        tn.pf_by_n = false;
         const double t0 = now_s();
         if (!dummy) {
             const std::vector<uint32_t> keep = prof_cnt;
@@ -3921,26 +3938,68 @@ struct Model::Impl {
         return true;
     }
     int run_chunk = 0;   // (tests: Model::set_chunk)
+    int last_chunks = 0;   // (the last prompt's chunks)
+    // (tests, IK2_HIP_PF_TEST_FILE=F: F is read before each prompt - a number c > 0: equal chunks of at most c tokens
+    //  whatever the prompt's length, 1000000 + k: k equal chunks; 0: the positions' rule; no file, or anything else:
+    //  the default.  So one engine load can read the same addition in several cuts)
+    const std::string pf_test_file = std::getenv("IK2_HIP_PF_TEST_FILE") ? std::getenv("IK2_HIP_PF_TEST_FILE") : "";
+    // n new tokens in how many equal chunks.  One chunk runs the GPUs' stages one after the other, k chunks overlap
+    // them (k + 3 stage times on four GPUs) but each chunk pays its fixed part again - the experts it touches are read
+    // whole however few tokens route to them.  Measured (four R9700, additions to a 39K conversation and fresh
+    // prompts, each read in 1 .. 7 equal chunks): the best is 2 from ~100 tokens (-8% against one chunk at 100 - 200,
+    // -12% at 300 - 800), 3 from ~1,000 (-14 .. -19% at 1,200 - 3,000), 4 from ~5,000, each within 2% of its
+    // neighbours near the steps; from four chunks of tc on, chunks of tc (16K: -15% against the positions' 512 / 2048)
+    int chunks_by_n(int n, int tc) const {
+        const int k = n < tn.pf_n2 ? 1 : n < tn.pf_n3 ? 2 : n < tn.pf_n4 ? 3 : 4;
+        return std::max(k, (n + tc - 1) / tc);
+    }
 
     // n tokens at positions p0 .. as chunks through the GPUs' stages: a thread a GPU, the chunks one behind the other
     // (with a tap or a pick hook: a chunk at a time, a stage at a time - their calls in the layers' order)
     bool prompt(const int* ids, int n, int64_t p0, float* logits_out, std::string& err) {
         const int tc = run_chunk > 0 ? std::min(run_chunk, Tc) : Tc;
-        // the chunks end at the multiples of tc from position 0, wherever the prompt starts: a prompt read on from a
-        // saved chunk start takes the chunks - and so the arithmetic, to the bit - of the same prompt read from 0
+        // By the positions (IK2_HIP_PF_BY_POS=1; the warm-up and the tests' set chunk too): the chunks end at the
+        // multiples of tc from position 0, wherever the prompt starts: a prompt read on from a saved chunk start takes
+        // the chunks - and so the arithmetic, to the bit - of the same prompt read from 0
         // (IK2_HIP_PF_SMALL_CHUNK=s with a larger chunk: the positions below IK2_HIP_PF_SMALL_UNTIL - rounded up to a
         //  multiple of tc - in chunks of s, those after it of tc: the chunks still a matter of the positions alone, so
         //  a prompt read on from a saved chunk start takes the same ones; a short prompt reads as with chunks of s)
         const int sc = tn.pf_small_chunk > 0 && tn.pf_small_chunk < tc ? tn.pf_small_chunk : 0;
         const int64_t s_end = sc > 0 ? (tn.pf_small_until + tc - 1) / tc * tc : 0;
-        std::vector<std::pair<int, int>> ch;
-        for (int a = 0; a < n;) {
-            const int64_t p = p0 + a;
-            const int t = p < s_end ? sc : tc;
-            const int e = (int) std::min<int64_t>(n, (p / t + 1) * t - p0);
-            ch.push_back({a, e - a});
-            a = e;
+        // The default: the n new tokens in kn equal chunks from where they start, kn a matter of n alone (chunks_by_n:
+        // an addition to a held conversation in two to four chunks, a long prompt in chunks of tc).  Measured on four
+        // GPUs: by the positions an addition is one chunk or two as its place has it, its time with it (2,048 new
+        // tokens 2.3 s or 2.9 s), and the 512-token chunks below IK2_HIP_PF_SMALL_UNTIL - there for the short prompts
+        // - slow every longer prompt (8K by 20%, 39K by 6%).  The cut follows the request, not the positions: the
+        // same tokens read in another cut round differently (as 512- and 2048-token chunks do), and a prompt read on
+        // from a saved position is cut anew.  IK2_HIP_PF_BY_POS=1: the positions' rule for every prompt
+        int kn = run_chunk <= 0 && tc > 1 && tn.pf_by_n ? chunks_by_n(n, tc) : 0;
+        if (run_chunk <= 0 && tc > 1 && !pf_test_file.empty()) {   // (tests: see pf_test_file)
+            int v = -1;
+            if (FILE* fp = std::fopen(pf_test_file.c_str(), "r")) {
+                if (std::fscanf(fp, "%d", &v) != 1) v = -1;
+                std::fclose(fp);
+            }
+            if (v == 0) kn = 0;
+            else if (v > 1000000) kn = std::max(v - 1000000, (n + tc - 1) / tc);
+            else if (v > 0) kn = (n + std::min(v, tc) - 1) / std::min(v, tc);
         }
+        std::vector<std::pair<int, int>> ch;
+        if (kn > 0) {
+            for (int i = 0; i < kn; ++i) {
+                const int a = (int) ((int64_t) n * i / kn), e = (int) ((int64_t) n * (i + 1) / kn);
+                if (e > a) ch.push_back({a, e - a});
+            }
+        } else {
+            for (int a = 0; a < n;) {
+                const int64_t p = p0 + a;
+                const int t = p < s_end ? sc : tc;
+                const int e = (int) std::min<int64_t>(n, (p / t + 1) * t - p0);
+                ch.push_back({a, e - a});
+                a = e;
+            }
+        }
+        last_chunks = (int) ch.size();
         if (!taps_flush(err) || !swap_poll(err)) return false;
         abort_run = false;
         was_cancelled = false;
@@ -3948,8 +4007,15 @@ struct Model::Impl {
         // the histories at every chunk's start: the first saved here on every GPU (what a cancelled prompt goes back
         // to), the others by each stage as it starts its chunk
         hw = std::max(hw, p0 + n);
+        // (by the number of new tokens: a chunk start is saved pf_snap_min tokens or more past the last saved one -
+        //  small chunks would else take the ring's slots from the decoded positions a rewind reaches)
         std::vector<int> cslot;
-        for (const auto& [a, T] : ch) cslot.push_back(snap_alloc(p0 + a));
+        int a_saved = 0;
+        for (const auto& [a, T] : ch) {
+            const bool save = kn <= 0 || a == 0 || a - a_saved >= tn.pf_snap_min;
+            cslot.push_back(save ? snap_alloc(p0 + a) : -1);
+            if (save) a_saved = a;
+        }
         for (Gpu& gp : G) {
             CK(cudaSetDevice(gp.dev));
             if (!snap_copy(gp, cslot[0], true, err)) return false;
@@ -4020,8 +4086,8 @@ struct Model::Impl {
                 gp.n_pf_hit = gp.n_pf_miss = 0;
             }
             std::fprintf(stderr, "maya-ik2: prompt hash %016llx (%d tokens from %lld, top %d; prefetched experts %lld "
-                         "routed to, %lld not)\n", (unsigned long long) h, n, (long long) p0, top_id, (long long) hit,
-                         (long long) miss);
+                         "routed to, %lld not; %d chunks)\n", (unsigned long long) h, n, (long long) p0, top_id,
+                         (long long) hit, (long long) miss, last_chunks);
             if (const char* dir = std::getenv("IK2_HIP_PROMPT_LOGITS")) {   // (tests: the logits themselves, F32)
                 static int k = 0;
                 const std::string f = std::string(dir) + "/logits-" + std::to_string(k++) + "-" + std::to_string(n) + ".f32";
