@@ -195,6 +195,16 @@ struct Gpu {
     int64_t pf_p0 = -1;
     int64_t n_pf_hit = 0, n_pf_miss = 0;        // (prefetched experts the chunk routed to / did not)
     int64_t n_streamed = 0, n_experts = 0;
+    // (IK2_HIP_PF_HELP: a chunk's RAM experts shared with the GPUs that have no chunk in hand.)  help_mu: held by this
+    // GPU's own stage over its layers, or - try_lock - by the stage it helps, a layer's experts at a time.  Pinned, as
+    // the chunk's owner: the layer's input out to the helpers (h_hxf), their rows and the rows' entries back (h_rows,
+    // h_sent: a part a helper).  ev_help: as a helper, its last copy out
+    std::mutex help_mu;
+    float *h_hxf = nullptr, *h_rows = nullptr;
+    int* h_sent = nullptr;
+    cudaEvent_t ev_help = nullptr;
+    int64_t n_helped = 0;
+    int help_rows_max = 0;   // (as the chunk's owner: the most rows a layer's helpers sent back)
     // the expert cache's move in hand (one a GPU, its own thread and stream): expert `hot` from its RAM slot rs into
     // the layer's spare VRAM slot, expert `cold`'s blob from its VRAM slot out to RAM slot rs.  The decode thread
     // changes the maps between two steps: 1 the copies run, 2 they are done (hot's map flips), 3 cold's bytes go to
@@ -382,6 +392,14 @@ struct Model::Impl {
         // tokens, three from pf_n3, four from pf_n4 (IK2_HIP_PF_N2 / _N3 / _N4), more once four would pass the chunk
         // size; a chunk start is a saved position when it is pf_snap_min tokens or more past the last one
         // (IK2_HIP_PF_SNAP_MIN).  IK2_HIP_PF_BY_POS=1: every prompt's chunks by the positions alone, as before
+        // The GPUs with no chunk of their own in hand copy and run some of a chunk's RAM experts (experts_rows,
+        // help_plan; IK2_HIP_PF_HELP=0: none) - chunks of up to help_t tokens (the load's IK2_HIP_PF_HELP_T), a layer
+        // with at least pf_help_min RAM experts to copy; the plan's costs in microseconds: an expert's copy over a
+        // link, an expert's and a row's kernels, a row's way back, a helper's start (IK2_HIP_PF_HELP_MIN / _COPY_US /
+        // _EXP_US / _ROW_US / _RET_US / _START_US)
+        bool pf_help = true;
+        int pf_help_min = 4;
+        double pf_help_copy = 195, pf_help_exp = 25, pf_help_row = 1.5, pf_help_ret = 0.7, pf_help_start = 300;
         bool pf_by_n = true;
         int pf_n2 = 96, pf_n3 = 1000, pf_n4 = 5000, pf_snap_min = 256;
         bool attn_p16 = true;   // (the prompt attention's softmax writes F16 itself; IK2_HIP_ATTN_P16_OLD: + to_f16)
@@ -415,6 +433,13 @@ struct Model::Impl {
         tn.pf_small_chunk = (int) env_d("IK2_HIP_PF_SMALL_CHUNK", 0, 0, 1 << 20);
         tn.pf_small_until = (int64_t) env_d("IK2_HIP_PF_SMALL_UNTIL", 8192, 0, 1e12);
         tn.pf_by_n = env_d("IK2_HIP_PF_BY_POS", 0, 0, 1) == 0;
+        tn.pf_help = env_d("IK2_HIP_PF_HELP", 1, 0, 1) != 0;
+        tn.pf_help_min = (int) env_d("IK2_HIP_PF_HELP_MIN", 4, 1, 1 << 20);
+        tn.pf_help_copy = env_d("IK2_HIP_PF_HELP_COPY_US", 195, 0, 1e9);
+        tn.pf_help_exp = env_d("IK2_HIP_PF_HELP_EXP_US", 25, 0, 1e9);
+        tn.pf_help_row = env_d("IK2_HIP_PF_HELP_ROW_US", 1.5, 0, 1e9);
+        tn.pf_help_ret = env_d("IK2_HIP_PF_HELP_RET_US", 0.7, 0, 1e9);
+        tn.pf_help_start = env_d("IK2_HIP_PF_HELP_START_US", 300, 0, 1e9);
         tn.pf_n2 = (int) env_d("IK2_HIP_PF_N2", 96, 2, 1 << 30);
         tn.pf_n3 = (int) env_d("IK2_HIP_PF_N3", 1000, 3, 1 << 30);
         tn.pf_n4 = (int) env_d("IK2_HIP_PF_N4", 5000, 4, 1 << 30);
@@ -621,8 +646,18 @@ struct Model::Impl {
     // the flash attention's tokens a pass (IK2_HIP_ATTN_FLASH; IK2_HIP_FLASH_TS, read at the load: the distance table's
     // rows, flash_ts x n_head x rel_extent floats); 0 without it
     int flash_ts = 0;
+    // (the helping GPUs, IK2_HIP_PF_HELP; read at the load: the pinned buffers) the largest chunk helped, tokens
+    // (IK2_HIP_PF_HELP_T, the chunk size at most; 0: no buffers, no helping), and the rows a layer's helpers send back
+    // at most (IK2_HIP_PF_HELP_ROWS): 4,608 floats a token and a row, 38 + 151 MB of pinned RAM a GPU at 2048 and 8192
+    int help_t = 0, help_rows = 0;
     bool chunk_scratch(Gpu& gp, std::string& err) {
         if (Tc <= 0) return true;
+        if (help_t > 0 && help_rows > 0 && G.size() > 1) {
+            CK(cudaMallocHost((void**) &gp.h_hxf, (size_t) help_t * g.n_embd * 4));
+            CK(cudaMallocHost((void**) &gp.h_rows, (size_t) help_rows * g.n_embd * 4));
+            CK(cudaMallocHost((void**) &gp.h_sent, (size_t) help_rows * 4));
+            CK(cudaEventCreateWithFlags(&gp.ev_help, cudaEventDisableTiming));
+        }
         const size_t blob_max = gp.blob_max;
         const size_t T = (size_t) Tc, E = (size_t) g.n_embd, HD = (size_t) g.n_head * g.head_dim, nu = (size_t) g.n_used;
         const size_t kvd = (size_t) g.n_head_kv * g.head_dim, H = (size_t) g.n_head;
@@ -1174,8 +1209,9 @@ struct Model::Impl {
             bool& r;
             bool v;
             ~KeepB() { r = v; }
-        } keep_bn{tn.pf_by_n, tn.pf_by_n};
+        } keep_bn{tn.pf_by_n, tn.pf_by_n}, keep_hp{tn.pf_help, tn.pf_help};
         tn.pf_by_n = false;
+        tn.pf_help = false;   // (the dummy's zero blob is one GPU's own)
         const double t0 = now_s();
         if (!dummy) {
             const std::vector<uint32_t> keep = prof_cnt;
@@ -1273,6 +1309,10 @@ struct Model::Impl {
         flash_ts = env_d("IK2_HIP_ATTN_FLASH", 0, 0, 1) != 0 ? (int) env_d("IK2_HIP_FLASH_TS", 128, 16, 1 << 16) : 0;
         kS_n = (size_t) env_d("IK2_HIP_S_FLOOR_MI", 44, 1, 4096) << 20;
         warm_n = (int) env_d("IK2_HIP_WARM_TOKENS", 256, 2, 1 << 20);
+        if (Tc > 1) {
+            help_t = (int) std::min<double>(Tc, env_d("IK2_HIP_PF_HELP_T", 2048, 0, 1 << 20));
+            help_rows = (int) env_d("IK2_HIP_PF_HELP_ROWS", 8192, 64, 1 << 24);
+        }
         o.rewind = (int) std::max<int64_t>(0, std::min<int64_t>(o.rewind, o.max_ctx));
         for (int64_t& x : snap_pos) x = -1;
         int ndev = 0;
@@ -3071,7 +3111,7 @@ struct Model::Impl {
     // wbase): gp.c_y = (accumulate: +=) each token's weighted sum of them.  max_rows: the most entries an expert has;
     // n_rows: the set's entries (all its experts')
     bool sets(Layer& l, Gpu& gp, int T, const int* slot, const uint8_t* wbase, int n_slots, int max_rows, int n_rows,
-              bool accumulate, std::string& err) {
+              bool accumulate, std::string& err, bool scatter = true) {
         const int E = g.n_embd, ff = g.n_ff_exp, nu = g.n_used;
         cudaStream_t s = gp.s;
         const bool bits = !tn.sort_old && n_slots <= g.n_expert + 4 &&
@@ -3079,6 +3119,10 @@ struct Model::Impl {
                                            gp.c_srow, gp.c_sent, s);
         if (!bits) hk::moe_sort(gp.c_ids, T, nu, g.n_expert, gp.c_bounds, gp.c_stok, gp.c_srow, s, slot, nullptr, n_slots);
         (void) accumulate;
+        if (!scatter && !bits) {   // (a helper's set: its rows by their entries, moe_sort_bits' c_sent)
+            err = "layer " + std::to_string(l.il) + ": a helper's set without the rows' entries";
+            return false;
+        }
         if (n_slots == 0 || max_rows == 0) return true;
         iq::SetArgs a;
         a.wbase = wbase;
@@ -3118,9 +3162,139 @@ struct Model::Impl {
             err = "layer " + std::to_string(l.il) + ": the experts' down sets did not run";
             return false;
         }
+        if (!scatter) return true;   // (the rows go back to the chunk's GPU as they are: help_queue)
         if (bits) k::scatter_set_rows(gp.c_sy, gp.c_sent, n_rows, E, gp.c_ent, s);   // (each entry's output: experts_rows
         else k::scatter_rows(gp.c_sy, gp.c_srow, T * nu, E, gp.c_ent, s);           //  sums them)
         return true;
+    }
+
+    // ---- IK2_HIP_PF_HELP: the GPUs with no chunk of their own in hand take some of a chunk's RAM experts -----------
+    // A short addition is one chunk or a few: the GPU whose layers it is at works, the others wait, and the RAM experts
+    // the chunk routes to all come over that one GPU's link.  Here each idle GPU is handed a share of them: it copies
+    // them over its own link into its own staging buffers, runs them on the layer's input (sent through pinned
+    // memory, F32 as it is) and sends back each entry's output row; the chunk's GPU puts the rows in their entries'
+    // places and sums each token's eight in the same order as ever (combine_rows) - the same bits whoever ran an
+    // expert.  Nothing moves in VRAM, decode is untouched.  A GPU helps only between its own chunks (help_mu: its
+    // stage holds it over its layers, the chunk it helps takes it a layer's experts at a time), with the scratch of its
+    // own chunks; its staging buffers are sized for its own layers' experts, so of a layer with larger ones it takes
+    // fewer a pass.  Measured (four R9700, additions to a 39K conversation, the expert cache on): 30 - 800 new tokens
+    // 16 - 24% faster, 1,600 - 4,096 10 - 12%, 8,192 6%; fresh prompts 1K 18%, 8K 8%, 39K 2%; the same prompt hashes.
+    // Who takes which expert (the busiest first): the GPU that would have it done soonest by the plan's costs - the
+    // owner's link is free at once but its kernels only after the VRAM experts' work (own_us); a helper starts later
+    // (the input's way in) and its rows have a way back.  hx[i]: helper i's experts; away: the experts given away
+    void help_plan(const std::vector<int>& cand, const std::vector<int>& cnt, double own_us, int T, size_t nh,
+                   std::vector<std::vector<int>>& hx, std::vector<char>& away) const {
+        struct P {
+            double link, comp;
+        };
+        const double start = tn.pf_help_start + (double) T * g.n_embd * 4.0 / 56e3;   // (56 GB/s a link)
+        P own{0.0, own_us};
+        std::vector<P> hp(nh, P{start, start});
+        std::vector<int> hrows(nh, 0);
+        std::vector<int> order(cand);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return cnt[(size_t) a] > cnt[(size_t) b]; });
+        int rows_away = 0;
+        for (int e : order) {
+            const int c = cnt[(size_t) e];
+            const double work = tn.pf_help_exp + tn.pf_help_row * c;
+            const double fo = std::max(own.link + tn.pf_help_copy, own.comp) + work;
+            int best = -1;
+            double fb = fo;
+            if (rows_away + c <= std::min(help_rows, Tc * g.n_used))   // (the pinned rows; this GPU's c_sy)
+                for (size_t i = 0; i < nh; ++i) {
+                    const double f = std::max(hp[i].link + tn.pf_help_copy, hp[i].comp) + work +
+                                     tn.pf_help_ret * (hrows[i] + c);
+                    if (f < fb) {
+                        fb = f;
+                        best = (int) i;
+                    }
+                }
+            if (best < 0) {
+                own.link += tn.pf_help_copy;
+                own.comp = fo;
+            } else {
+                P& h = hp[(size_t) best];
+                h.comp = std::max(h.link + tn.pf_help_copy, h.comp) + work;
+                h.link += tn.pf_help_copy;
+                hrows[(size_t) best] += c;
+                rows_away += c;
+                hx[(size_t) best].push_back(e);
+                away[(size_t) e] = 1;
+            }
+        }
+    }
+    // Helper hp's share ex of layer l's RAM experts for the chunk of GPU gp, queued on hp's streams by the calling
+    // (gp's) thread: the layer's input and the picks from gp's pinned memory, the experts over hp's link into its
+    // staging buffers in passes as experts_rows', each pass's sets, their rows and the rows' entries out to gp's pinned
+    // h_rows / h_sent from row r0 on; ev_help after the last.  n_rows: the rows it sends
+    bool help_queue(Layer& l, Gpu& gp, Gpu& hp, int T, std::vector<int> ex, const std::vector<int>& cnt, int r0,
+                    int& n_rows, std::string& err) {
+        const int ne = g.n_expert, nu = g.n_used;
+        const size_t E = (size_t) g.n_embd;
+        // (hp's staging buffers hold kStage of its own layers' largest expert: of this layer's, as many as fit)
+        const size_t stg = std::min((size_t) (tn.stage_use > 0 ? std::min(tn.stage_use, kStage) : kStage),
+                                    (size_t) kStage * hp.blob_max / l.blob);
+        std::sort(ex.begin(), ex.end(), [&](int a, int b) { return l.ram_of[(size_t) a] < l.ram_of[(size_t) b]; });
+        CK(cudaSetDevice(hp.dev));
+        CK(cudaMemcpyAsync(hp.c_xf, gp.h_hxf, sizeof(float) * (size_t) T * E, cudaMemcpyHostToDevice, hp.s));
+        CK(cudaMemcpyAsync(hp.c_ids, gp.hc_ids, sizeof(int) * (size_t) T * nu, cudaMemcpyHostToDevice, hp.s));
+        n_rows = 0;
+        size_t pass = 0;
+        for (size_t q0 = 0; q0 < ex.size(); q0 += stg, ++pass) {
+            const int b = (int) (pass & 1);
+            const size_t np = std::min(stg, ex.size() - q0);
+            int* pm = hp.hc_pmap + pass * (size_t) ne;
+            for (int e = 0; e < ne; ++e) pm[e] = -1;
+            int pmr = 0, prows = 0;
+            CK(cudaStreamWaitEvent(hp.s2, hp.ev_done[b], 0));   // (the buffer's last pass, hp's own too, has run)
+            for (size_t j = 0; j < np;) {   // (runs of neighbours in RAM: a copy each)
+                const int rs = l.ram_of[(size_t) ex[q0 + j]];
+                size_t run = 1;
+                while (j + run < np && l.ram_of[(size_t) ex[q0 + j + run]] == rs + (int) run) ++run;
+                if (cudaMemcpyAsync(hp.xstage[b] + j * l.blob, l.ram + (size_t) rs * l.blob, run * l.blob,
+                                    cudaMemcpyHostToDevice, hp.s2) != cudaSuccess) {
+                    err = "layer " + std::to_string(l.il) + ": GPU " + std::to_string(hp.dev) + " could not copy " +
+                          std::to_string(run) + " experts of " + std::to_string(l.blob) + " bytes to slot " +
+                          std::to_string(j) + " of its staging buffer (" + std::to_string(kStage * hp.blob_max) +
+                          " bytes)";
+                    (void) cudaGetLastError();
+                    (void) cudaSetDevice(gp.dev);
+                    return false;
+                }
+                j += run;
+            }
+            for (size_t j = 0; j < np; ++j) {
+                const int e = ex[q0 + j];
+                pm[e] = (int) j;
+                pmr = std::max(pmr, cnt[(size_t) e]);
+                prows += cnt[(size_t) e];
+            }
+            CK(cudaMemcpyAsync(hp.pmap[b], pm, sizeof(int) * ne, cudaMemcpyHostToDevice, hp.s2));
+            CK(cudaEventRecord(hp.ev_copy[b], hp.s2));
+            CK(cudaStreamWaitEvent(hp.s, hp.ev_copy[b], 0));
+            if (!sets(l, hp, T, hp.pmap[b], hp.xstage[b], (int) np, pmr, prows, true, err, false)) return false;
+            CK(cudaMemcpyAsync(gp.h_rows + (size_t) (r0 + n_rows) * E, hp.c_sy, sizeof(float) * (size_t) prows * E,
+                               cudaMemcpyDeviceToHost, hp.s));
+            CK(cudaMemcpyAsync(gp.h_sent + r0 + n_rows, hp.c_sent, sizeof(int) * (size_t) prows, cudaMemcpyDeviceToHost,
+                               hp.s));
+            CK(cudaEventRecord(hp.ev_done[b], hp.s));
+            n_rows += prows;
+        }
+        CK(cudaEventRecord(hp.ev_help, hp.s));
+        CK(cudaSetDevice(gp.dev));
+        hp.n_helped += (int64_t) ex.size();
+        return true;
+    }
+    // (the owner's thread waits for a helper's last copy out: a spin on the event - the wake-up of a blocking wait
+    //  would be the GPU's idle time at every layer - then, after 100 ms, the blocking wait)
+    bool help_wait(Gpu& gp, Gpu& hp) {
+        if (cudaSetDevice(hp.dev) != cudaSuccess) return false;
+        const double t0 = now_s();
+        cudaError_t q = cudaEventQuery(hp.ev_help);
+        while (q == cudaErrorNotReady && now_s() - t0 < 0.1) q = cudaEventQuery(hp.ev_help);
+        if (q == cudaErrorNotReady) q = cudaEventSynchronize(hp.ev_help);
+        (void) cudaGetLastError();
+        return cudaSetDevice(gp.dev) == cudaSuccess && q == cudaSuccess;
     }
 
     // The chunk's routed experts (gp.c_xf -> gp.c_y): the router, the VRAM experts' sets, then the RAM experts the
@@ -3129,12 +3303,32 @@ struct Model::Impl {
     bool experts_rows(Layer& l, Gpu& gp, int T, int64_t p0, std::string& err) {
         const int nu = g.n_used, ne = g.n_expert;
         cudaStream_t s = gp.s;
+        // (IK2_HIP_PF_HELP: the GPUs with no chunk in hand, taken for this layer's experts - released on the way out)
+        std::vector<Gpu*> helpers;
+        struct Release {
+            std::vector<Gpu*>& h;
+            ~Release() {
+                for (Gpu* x : h) x->help_mu.unlock();
+            }
+        } release{helpers};
+        const bool help = help_now() && T <= help_t && !tn.sort_old && l.ram != nullptr && l.n_copy > 0 &&
+                          gp.h_rows != nullptr;
+        bool help_free = false;   // (some GPU is free now: the layer's input goes out with the picks - the GPUs are
+                                  //  taken once the picks are in, not over the wait for the layer's attention)
+        if (help)
+            for (Gpu& x : G)
+                if (&x != &gp && x.h_rows != nullptr && x.help_mu.try_lock()) {
+                    x.help_mu.unlock();
+                    help_free = true;
+                }
         if (!gemm(gp, l.router, gp.c_xf, T, gp.c_rl)) {
             err = "layer " + std::to_string(l.il) + ": the router's GEMM failed";
             return false;
         }
         hk::router(gp.c_rl, T, ne, l.router_b, nu, true, g.w_scale, gp.c_ids, gp.c_rw, s);
         CK(cudaMemcpyAsync(gp.hc_ids, gp.c_ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
+        if (help_free)
+            CK(cudaMemcpyAsync(gp.h_hxf, gp.c_xf, sizeof(float) * (size_t) T * g.n_embd, cudaMemcpyDeviceToHost, s));
         if (tapf || pick_hook) {
             CK(cudaMemcpyAsync(gp.hc_rw, gp.c_rw, sizeof(float) * T * nu, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(gp.hc_rl, gp.c_rl, sizeof(float) * T * ne, cudaMemcpyDeviceToHost, s));
@@ -3170,6 +3364,11 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(gp.c_ids, gp.hc_ids, sizeof(int) * T * nu, cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(gp.c_rw, gp.hc_rw, sizeof(float) * T * nu, cudaMemcpyHostToDevice, s));
         }
+        if (help_free)
+            for (Gpu& x : G)
+                if (&x != &gp && x.h_rows != nullptr && x.xstage[0] != nullptr &&
+                    (size_t) kStage * x.blob_max >= l.blob && x.help_mu.try_lock())
+                    helpers.push_back(&x);
         // each expert's entries; the most among the VRAM ones
         std::vector<int> cnt((size_t) ne, 0);
         uint32_t* prof = prof_cnt.data() + (size_t) l.il * ne;
@@ -3200,6 +3399,32 @@ struct Model::Impl {
             bool copy;
         };
         std::vector<std::vector<Item>> passes;
+        // (IK2_HIP_PF_HELP) the helpers' shares of the RAM experts to copy - not the prefetched ones the chunk routes
+        // to (they are in this GPU's buffer already), not the ones in place in the files; uo: this GPU's own
+        std::vector<std::vector<int>> hx(helpers.size());
+        std::vector<int> uo;
+        if (!helpers.empty()) {
+            std::vector<char> hit((size_t) ne, 0), away((size_t) ne, 0);
+            if (gp.pf_il == l.il && gp.pf_p0 == p0)
+                for (size_t i = 0; i < gp.pf_e.size() && i < stg; ++i) {
+                    const int e = gp.pf_e[i];
+                    if (e >= 0 && cnt[(size_t) e] > 0 && l.slot_of[(size_t) e] < 0) hit[(size_t) e] = 1;
+                }
+            std::vector<int> cand;
+            for (int e : u)
+                if (!hit[(size_t) e] && l.ram_of[(size_t) e] >= 0 && l.ram_of[(size_t) e] < l.n_copy) cand.push_back(e);
+            if ((int) cand.size() >= tn.pf_help_min) {
+                double own_us = 0;
+                for (int e = 0; e < ne; ++e)
+                    if (cnt[(size_t) e] > 0 && (l.slot_of[(size_t) e] >= 0 || hit[(size_t) e]))
+                        own_us += tn.pf_help_exp + tn.pf_help_row * cnt[(size_t) e];
+                help_plan(cand, cnt, own_us, T, helpers.size(), hx, away);
+            }
+            for (int e : u)
+                if (!away[(size_t) e]) uo.push_back(e);
+        } else {
+            uo = u;
+        }
         {
             std::vector<char> kept((size_t) ne, 0);
             if (gp.pf_il == l.il && gp.pf_p0 == p0) {
@@ -3216,7 +3441,7 @@ struct Model::Impl {
                 }
                 for (size_t i = gp.pf_e.size(); i < stg; ++i) fill.push_back((int) i);
                 size_t f = 0;
-                for (int e : u)
+                for (int e : uo)
                     if (!kept[(size_t) e] && f < fill.size()) {
                         p0v.push_back({e, fill[f++], true});
                         kept[(size_t) e] = 1;
@@ -3225,7 +3450,7 @@ struct Model::Impl {
                 if (!p0v.empty()) passes.push_back(std::move(p0v));
             }
             std::vector<int> rest;
-            for (int e : u)
+            for (int e : uo)
                 if (!kept[(size_t) e]) rest.push_back(e);
             for (size_t q0 = 0; q0 < rest.size(); q0 += stg) {
                 std::vector<Item> pv;
@@ -3328,6 +3553,32 @@ struct Model::Impl {
         if (u.size() > (size_t) g.n_expert) {
             err = "layer " + std::to_string(l.il) + ": more staging passes than the maps hold";
             return false;
+        }
+        if (!helpers.empty()) {
+            // the helpers' jobs (this GPU's own work is queued: it runs meanwhile), then their rows in: one copy, each
+            // row to its entry's place.  The pinned rows are this GPU's: the helpers are free once their copies ran
+            int rows = 0;
+            std::vector<int> hr(helpers.size(), 0);
+            for (size_t i = 0; i < helpers.size(); ++i)
+                if (!hx[i].empty()) {
+                    if (!help_queue(l, gp, *helpers[i], T, hx[i], cnt, rows, hr[i], err)) {
+                        (void) cudaSetDevice(gp.dev);
+                        return false;
+                    }
+                    rows += hr[i];
+                }
+            for (size_t i = 0; i < helpers.size(); ++i)
+                if (hr[i] > 0 && !help_wait(gp, *helpers[i])) {
+                    err = "layer " + std::to_string(l.il) + ": a helping GPU's experts did not run";
+                    return false;
+                }
+            gp.help_rows_max = std::max(gp.help_rows_max, rows);
+            if (rows > 0) {
+                CK(cudaMemcpyAsync(gp.c_sy, gp.h_rows, sizeof(float) * (size_t) rows * g.n_embd, cudaMemcpyHostToDevice,
+                                   s));
+                CK(cudaMemcpyAsync(gp.c_sent, gp.h_sent, sizeof(int) * (size_t) rows, cudaMemcpyHostToDevice, s));
+                k::scatter_set_rows(gp.c_sy, gp.c_sent, rows, g.n_embd, gp.c_ent, s);
+            }
         }
         k::combine_rows(gp.c_ent, gp.c_rw, T, nu, g.n_embd, gp.c_y, s);
         gp.n_streamed += (int64_t) u.size();
@@ -3479,6 +3730,10 @@ struct Model::Impl {
             }
             in.cv.notify_all();
         }
+        // (IK2_HIP_PF_HELP: its layers' scratch is its own from here to the stage's end - a layer it is helping with
+        //  finishes first)
+        std::unique_lock<std::mutex> own(gp.help_mu, std::defer_lock);
+        if (help_t > 0) own.lock();
         const bool taps = taps_on && !tapf && !pick_hook;
         float* ptap = taps && !p_taps.empty() ? p_taps[(size_t) ci % p_taps.size()] : nullptr;
         const size_t TcE = (size_t) Tc * E;
@@ -3941,8 +4196,11 @@ struct Model::Impl {
     int last_chunks = 0;   // (the last prompt's chunks)
     // (tests, IK2_HIP_PF_TEST_FILE=F: F is read before each prompt - a number c > 0: equal chunks of at most c tokens
     //  whatever the prompt's length, 1000000 + k: k equal chunks; 0: the positions' rule; no file, or anything else:
-    //  the default.  So one engine load can read the same addition in several cuts)
+    //  the default.  So one engine load can read the same addition in several cuts.  A second number: 1 / 0, the
+    //  helping GPUs (IK2_HIP_PF_HELP) on / off for the prompt)
     const std::string pf_test_file = std::getenv("IK2_HIP_PF_TEST_FILE") ? std::getenv("IK2_HIP_PF_TEST_FILE") : "";
+    int pf_help_test = -1;
+    bool help_now() const { return help_t > 0 && G.size() > 1 && (pf_help_test >= 0 ? pf_help_test != 0 : tn.pf_help); }
     // n new tokens in how many equal chunks.  One chunk runs the GPUs' stages one after the other, k chunks overlap
     // them (k + 3 stage times on four GPUs) but each chunk pays its fixed part again - the experts it touches are read
     // whole however few tokens route to them.  Measured (four R9700, additions to a 39K conversation and fresh
@@ -3976,8 +4234,11 @@ struct Model::Impl {
         int kn = run_chunk <= 0 && tc > 1 && tn.pf_by_n ? chunks_by_n(n, tc) : 0;
         if (run_chunk <= 0 && tc > 1 && !pf_test_file.empty()) {   // (tests: see pf_test_file)
             int v = -1;
+            pf_help_test = -1;
             if (FILE* fp = std::fopen(pf_test_file.c_str(), "r")) {
-                if (std::fscanf(fp, "%d", &v) != 1) v = -1;
+                const int got = std::fscanf(fp, "%d %d", &v, &pf_help_test);
+                if (got < 1) v = -1;
+                if (got < 2) pf_help_test = -1;
                 std::fclose(fp);
             }
             if (v == 0) kn = 0;
@@ -4079,15 +4340,20 @@ struct Model::Impl {
             uint64_t h = 1469598103934665603ull;
             const uint8_t* b = (const uint8_t*) lg.data();
             for (size_t i = 0; i < lg.size() * sizeof(float); ++i) h = (h ^ b[i]) * 1099511628211ull;
-            int64_t hit = 0, miss = 0;
+            int64_t hit = 0, miss = 0, helped = 0;
+            int hrows = 0;
             for (Gpu& gp : G) {
                 hit += gp.n_pf_hit;
                 miss += gp.n_pf_miss;
-                gp.n_pf_hit = gp.n_pf_miss = 0;
+                helped += gp.n_helped;
+                hrows = std::max(hrows, gp.help_rows_max);
+                gp.n_pf_hit = gp.n_pf_miss = gp.n_helped = 0;
+                gp.help_rows_max = 0;
             }
             std::fprintf(stderr, "maya-ik2: prompt hash %016llx (%d tokens from %lld, top %d; prefetched experts %lld "
-                         "routed to, %lld not; %d chunks)\n", (unsigned long long) h, n, (long long) p0, top_id,
-                         (long long) hit, (long long) miss, last_chunks);
+                         "routed to, %lld not; %d chunks; %lld experts run by helping GPUs, %d rows a layer at "
+                         "most)\n", (unsigned long long) h, n, (long long) p0, top_id, (long long) hit, (long long) miss,
+                         last_chunks, (long long) helped, hrows);
             if (const char* dir = std::getenv("IK2_HIP_PROMPT_LOGITS")) {   // (tests: the logits themselves, F32)
                 static int k = 0;
                 const std::string f = std::string(dir) + "/logits-" + std::to_string(k++) + "-" + std::to_string(n) + ".f32";
