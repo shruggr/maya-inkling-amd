@@ -74,7 +74,8 @@ static bool attn_rows(const float* q, const float* rel, const float* sink, int T
 namespace iq = strata::ds4::gguf::iq;
 namespace hk = hy4::k;
 
-extern "C" void dequantize_row_q5_K(const void* x, float* y, int64_t k);   // (ggml-quants: a token's embedding row)
+extern "C" void dequantize_row_q4_K(const void* x, float* y, int64_t k);   // (ggml-quants: a token's embedding row)
+extern "C" void dequantize_row_q5_K(const void* x, float* y, int64_t k);
 extern "C" void dequantize_row_q6_K(const void* x, float* y, int64_t k);
 
 namespace {
@@ -125,10 +126,12 @@ struct Layer {
     cudaEvent_t pe[10] = {};      // (IK2_HIP_PHASES: the host-free step's phase marks on its GPU's stream)
     float *m_pub = nullptr, *m_cpu = nullptr;   // (mapped host memory: its routing out to the lane, the lane's sum back)
     float* snap = nullptr;        // the histories' saved copies [kSnaps][k | v | attention | FFN]
-    // the routed experts: a blob each (the fused gate | up rows, then down), in VRAM or in RAM
-    const Tensor *t_gu = nullptr, *t_dn = nullptr;
+    // the routed experts: a blob each (the gate | up rows, then down), in VRAM or in RAM.  In the files: t_gu the fused
+    // gate | up tensor (each expert's gate rows, then its up rows: unsloth's layout), or - llama.cpp PR #32187's - the
+    // gate tensor, t_up the up one beside it (nullptr: fused); gs / us an expert's bytes in t_gu / t_up
+    const Tensor *t_gu = nullptr, *t_up = nullptr, *t_dn = nullptr;
     int tg = 0, td = 0;
-    size_t gub = 0, db = 0, blob = 0, tr[3] = {0, 0, 0};
+    size_t gub = 0, db = 0, blob = 0, tr[3] = {0, 0, 0}, gs = 0, us = 0;
     uint8_t* experts = nullptr;   // the VRAM ones, a blob a slot
     std::vector<int> slot_of;     // each expert's VRAM slot (-1: in RAM), and its RAM slot (-1: in VRAM)
     std::vector<int> ram_of;
@@ -556,10 +559,70 @@ struct Model::Impl {
     }
 
     // ---- loading -------------------------------------------------------------------------------------------------
+    // (the GGUF's layout: unsloth's - the names the engine asks for - or llama.cpp PR #32187's, gate and up apart:
+    //  split_layout, set at the load from blk.0's experts)
+    bool split_layout = false;
+    // a tensor by unsloth's name, under the file's own name (PR #32187's: upstream's ik2_main.cu's map, the other way)
+    std::string file_name(const std::string& n) const {
+        if (!split_layout) return n;
+        static const std::pair<const char*, const char*> m[] = {
+            {"attn_rel.weight", "attn_r.weight"}, {"attn_rel_clip.weight", "attn_r_clip.weight"},
+            {"attn_rel_bias.weight", "attn_rel_proj.weight"}, {"attn_res_query.weight", "attn_res_score.weight"},
+            {"ffn_res_query.weight", "ffn_res_score.weight"}, {"output_res_query.weight", "output_res_score.weight"},
+            {"attn_q_inp_norm.weight", "attn_q_in_norm.weight"}, {"attn_k_inp_norm.weight", "attn_k_in_norm.weight"},
+            {"attn_v_inp_norm.weight", "attn_v_in_norm.weight"}, {"attn_k_conv.weight", "shortconv_k.weight"},
+            {"attn_v_conv.weight", "shortconv_v.weight"}, {"attn_post_conv.weight", "shortconv_attn.weight"},
+            {"ffn_post_conv.weight", "shortconv_mlp.weight"}, {"attn_k_conv_proj.weight", "shortconv_k_dyn.weight"},
+            {"attn_v_conv_proj.weight", "shortconv_v_dyn.weight"}};
+        const size_t dot = n.rfind('.', n.size() - 8);   // (the name past "blk.N.": its last two parts)
+        const size_t b = n.compare(0, 4, "blk.") == 0 && dot != std::string::npos ? dot + 1 : 0;
+        for (const auto& [a, f] : m)
+            if (n.compare(b, std::string::npos, a) == 0) return n.substr(0, b) + f;
+        return n;
+    }
     const Tensor* need(const std::string& n, std::string& err) {
-        const Tensor* t = pk.get(n);
-        if (!t) err = "the pack has no " + n;
+        const Tensor* t = pk.get(file_name(n));
+        if (!t) err = "the pack has no " + file_name(n);
         return t;
+    }
+    // PR #32187's values of the same weights, as unsloth's (the kernels'): its short convs fold the residual (tap 3,
+    // the current token) and the output scale into their taps - w' = s w, w'[3] += s, s 1 / sqrt(5), 1 / 3 on the
+    // global layers' K / V convs, whose input-dependent taps carry it as well (the projections times 1 / 3) - and its
+    // relative-position table is [d_rel][extent], unsloth's [extent][d_rel].  Upstream folds unsloth's the other way
+    // (ik2_main.cu's conv_w / dyn_host / rel_proj).  false: n is one of unsloth's as it is
+    bool unfold(const std::string& n, const Tensor& t, std::vector<float>& v) const {
+        if (!split_layout || t.type != "F32") return false;
+        auto ends = [&](const char* x) {
+            const size_t k = std::strlen(x);
+            return n.size() > k && n.compare(n.size() - k, k, x) == 0 && n[n.size() - k - 1] == '.';
+        };
+        const bool kv = ends("attn_k_conv.weight") || ends("attn_v_conv.weight");
+        const bool post = ends("attn_post_conv.weight") || ends("ffn_post_conv.weight");
+        const bool proj = ends("attn_k_conv_proj.weight") || ends("attn_v_conv_proj.weight");
+        const bool rel = ends("attn_rel_bias.weight");
+        if (!kv && !post && !proj && !rel) return false;
+        const float* src = (const float*) pk.data(t);
+        const size_t nv = (size_t) (t.bytes / 4);
+        v.assign(src, src + nv);
+        if (rel) {   // ([ne1 = d_rel][ne0 = extent] -> [extent][d_rel])
+            const size_t ext = (size_t) t.n(0), dr = (size_t) t.n(1);
+            for (size_t r = 0; r < dr; ++r)
+                for (size_t e = 0; e < ext; ++e) v[e * dr + r] = src[r * ext + e];
+            return true;
+        }
+        if (proj) {
+            for (float& x : v) x = (float) ((double) x * 3.0);
+            return true;
+        }
+        int il = -1;
+        std::sscanf(n.c_str(), "blk.%d.", &il);
+        const bool dyn = kv && il >= 0 && il < (int) g.swa.size() && !g.swa[(size_t) il];
+        const double sc = dyn ? 1.0 / 3.0 : 1.0 / std::sqrt(5.0);
+        for (size_t i = 0; i + 3 < nv; i += 4) {
+            for (int j = 0; j < 4; ++j) v[i + (size_t) j] = (float) ((double) src[i + (size_t) j] / sc);
+            v[i + 3] = (float) ((double) src[i + 3] / sc - 1.0);
+        }
+        return true;
     }
     // an F32 tensor of `want` values on the device
     bool f32(Gpu& gp, const std::string& n, float*& p, std::string& err, int64_t want) {
@@ -570,6 +633,8 @@ struct Model::Impl {
                   " expected";
             return false;
         }
+        std::vector<float> v;
+        if (unfold(n, *t, v)) return gp.alloc(p, (size_t) want, err) && gp.h2d(p, v.data(), t->bytes, err);
         return gp.alloc(p, (size_t) want, err) && gp.h2d(p, pk.data(*t), t->bytes, err);
     }
     // a matrix [k, n] in a type the GEMVs take (BF16: as F32 in VRAM)
@@ -606,7 +671,9 @@ struct Model::Impl {
             return false;
         }
         uint8_t* d = nullptr;
-        if (!gp.alloc(d, t->bytes, err) || !gp.h2d(d, pk.data(*t), t->bytes, err)) return false;
+        std::vector<float> v;
+        const bool fix = unfold(n, *t, v);
+        if (!gp.alloc(d, t->bytes, err) || !gp.h2d(d, fix ? (const void*) v.data() : pk.data(*t), t->bytes, err)) return false;
         m.w = d;
         return true;
     }
@@ -715,22 +782,35 @@ struct Model::Impl {
     bool expert_geo(Layer& l, std::string& err) {
         const std::string p = "blk." + std::to_string(l.il) + ".";
         const int E = g.n_embd, ff = g.n_ff_exp;
-        l.t_gu = need(p + "ffn_gate_up_exps.weight", err);
-        l.t_dn = l.t_gu ? need(p + "ffn_down_exps.weight", err) : nullptr;
+        if (split_layout) {   // (PR #32187's: gate and up apart, of one type - a blob's gate | up rows take one)
+            l.t_gu = need(p + "ffn_gate_exps.weight", err);
+            l.t_up = l.t_gu ? need(p + "ffn_up_exps.weight", err) : nullptr;
+            if (!l.t_up) return false;
+        } else {
+            l.t_gu = need(p + "ffn_gate_up_exps.weight", err);
+            if (!l.t_gu) return false;
+        }
+        l.t_dn = need(p + "ffn_down_exps.weight", err);
         if (!l.t_dn) return false;
         l.tg = type_id(l.t_gu->type);
         l.td = type_id(l.t_dn->type);
+        const int gu_rows = l.t_up ? ff : 2 * ff;   // (rows an expert has in t_gu)
         if (!iq::expert_supported(l.tg) || !iq::expert_supported(l.td) || !iq::mv_supported(l.tg) ||
-            !iq::mv_supported(l.td) || l.t_gu->n(0) != E || l.t_gu->n(1) != 2 * ff || l.t_gu->n(2) != g.n_expert ||
+            !iq::mv_supported(l.td) || l.t_gu->n(0) != E || l.t_gu->n(1) != gu_rows || l.t_gu->n(2) != g.n_expert ||
+            (l.t_up && (l.t_up->type != l.t_gu->type || l.t_up->n(0) != E || l.t_up->n(1) != ff ||
+                        l.t_up->n(2) != g.n_expert)) ||
             l.t_dn->n(0) != ff || l.t_dn->n(1) != E || l.t_dn->n(2) != g.n_expert) {
-            err = p + ": routed experts " + l.t_gu->type + " / " + l.t_dn->type + " (maya-ik2 runs ggml's expert "
-                  "types, a fused gate | up tensor)";
+            err = p + ": routed experts " + l.t_gu->type + (l.t_up ? " / " + l.t_up->type : std::string()) + " / " +
+                  l.t_dn->type + " (maya-ik2 runs ggml's expert types, gate | up fused or apart in one type)";
             return false;
         }
         const size_t rg = iq::row_bytes(l.tg, E);
         l.gub = rg * (size_t) (2 * ff);
         l.db = iq::row_bytes(l.td, ff) * (size_t) E;
-        if (l.gub * (size_t) g.n_expert != l.t_gu->bytes || l.db * (size_t) g.n_expert != l.t_dn->bytes) {
+        l.gs = rg * (size_t) gu_rows;
+        l.us = l.t_up ? rg * (size_t) ff : 0;
+        if (l.gs * (size_t) g.n_expert != l.t_gu->bytes || l.db * (size_t) g.n_expert != l.t_dn->bytes ||
+            (l.t_up && l.us * (size_t) g.n_expert != l.t_up->bytes)) {
             err = p + ": the experts' tensors are not whole rows";
             return false;
         }
@@ -740,9 +820,24 @@ struct Model::Impl {
         l.blob = al256(l.tr[2] + l.db);
         return true;
     }
+    // expert e's three matrices in the files: gate (fused: the gate | up rows), up, down
+    const uint8_t* f_gate(const Layer& l, int e) const { return pk.data(*l.t_gu) + (size_t) e * l.gs; }
+    const uint8_t* f_up(const Layer& l, int e) const {
+        return l.t_up ? pk.data(*l.t_up) + (size_t) e * l.us : f_gate(l, e) + l.tr[1];
+    }
+    const uint8_t* f_down(const Layer& l, int e) const { return pk.data(*l.t_dn) + (size_t) e * l.db; }
+    // ... as (start, bytes) ranges of the mapping: two, or three with gate and up apart
+    int f_ranges(const Layer& l, int e, std::pair<uintptr_t, size_t>* r) const {
+        int n = 0;
+        r[n++] = {(uintptr_t) f_gate(l, e), l.gs};
+        if (l.t_up) r[n++] = {(uintptr_t) f_up(l, e), l.us};
+        r[n++] = {(uintptr_t) f_down(l, e), l.db};
+        return n;
+    }
     void blob_copy(const Layer& l, int e, uint8_t* dst) const {
-        std::memcpy(dst, pk.data(*l.t_gu) + (size_t) e * l.gub, l.gub);
-        std::memcpy(dst + l.tr[2], pk.data(*l.t_dn) + (size_t) e * l.db, l.db);
+        std::memcpy(dst, f_gate(l, e), l.gs);
+        if (l.t_up) std::memcpy(dst + l.tr[1], f_up(l, e), l.us);
+        std::memcpy(dst + l.tr[2], f_down(l, e), l.db);
     }
 
     // the attention's scratch, floats: a token's tiles over every key, or a window's 9 rows' (kWin) over up to 4096 keys
@@ -1051,10 +1146,12 @@ struct Model::Impl {
             }
             l.cex.n_copy = l.n_copy;
             l.cex.fgu.resize(fil.size());
+            l.cex.fup.resize(fil.size());
             l.cex.fdn.resize(fil.size());
             for (size_t i = 0; i < fil.size(); ++i) {
-                l.cex.fgu[i] = pk.data(*l.t_gu) + (size_t) fil[i] * l.gub;
-                l.cex.fdn[i] = pk.data(*l.t_dn) + (size_t) fil[i] * l.db;
+                l.cex.fgu[i] = f_gate(l, fil[i]);
+                l.cex.fup[i] = f_up(l, fil[i]);
+                l.cex.fdn[i] = f_down(l, fil[i]);
             }
         }
         if (!ram.empty()) {
@@ -1073,8 +1170,8 @@ struct Model::Impl {
             // (the file's pages of this layer's experts are not read again: the mapping lets go of them - unless some
             //  are read in place)
             if (fil.empty()) {
-                madvise((void*) ((uintptr_t) pk.data(*l.t_gu) & ~(uintptr_t) 4095), (size_t) l.t_gu->bytes, MADV_DONTNEED);
-                madvise((void*) ((uintptr_t) pk.data(*l.t_dn) & ~(uintptr_t) 4095), (size_t) l.t_dn->bytes, MADV_DONTNEED);
+                for (const Tensor* t : {l.t_gu, l.t_up, l.t_dn})
+                    if (t) madvise((void*) ((uintptr_t) pk.data(*t) & ~(uintptr_t) 4095), (size_t) t->bytes, MADV_DONTNEED);
             }
 #else
             err = "the CPU lane's experts in RAM: Linux only for now";
@@ -1085,8 +1182,9 @@ struct Model::Impl {
         if (!fil.empty())   // (the pages of its experts copied into VRAM or RAM: let go of, the others' kept)
             for (int e = 0; e < g.n_expert; ++e) {
                 if (l.slot_of[(size_t) e] < 0 && l.ram_of[(size_t) e] >= l.n_copy) continue;
-                for (const auto& [base, n] : {std::pair<uintptr_t, size_t>{(uintptr_t) (pk.data(*l.t_gu) + (size_t) e * l.gub), l.gub},
-                                              std::pair<uintptr_t, size_t>{(uintptr_t) (pk.data(*l.t_dn) + (size_t) e * l.db), l.db}}) {
+                std::pair<uintptr_t, size_t> rr[3];
+                for (int k = 0, nr = f_ranges(l, e, rr); k < nr; ++k) {
+                    const auto [base, n] = rr[k];
                     const uintptr_t a0 = (base + 4095) & ~(uintptr_t) 4095, a1 = (base + n) & ~(uintptr_t) 4095;
                     if (a1 > a0) madvise((void*) a0, a1 - a0, MADV_DONTNEED);
                 }
@@ -1094,6 +1192,7 @@ struct Model::Impl {
 #endif
         l.cex.base = l.ram;
         l.cex.blob = l.blob;
+        l.cex.tr_up = l.tr[1];
         l.cex.tr_down = l.tr[2];
         return true;
     }
@@ -1105,9 +1204,9 @@ struct Model::Impl {
         if (jobs.empty()) return;
 #if defined(__linux__)
         for (const auto& j : jobs) {   // (the disk reads ahead what is not in the page cache)
-            const uintptr_t a = (uintptr_t) (pk.data(*l.t_gu) + (size_t) j.first * l.gub), b = (uintptr_t) (pk.data(*l.t_dn) + (size_t) j.first * l.db);
-            madvise((void*) (a & ~(uintptr_t) 4095), l.gub + (a & 4095), MADV_WILLNEED);
-            madvise((void*) (b & ~(uintptr_t) 4095), l.db + (b & 4095), MADV_WILLNEED);
+            std::pair<uintptr_t, size_t> rr[3];
+            for (int k = 0, nr = f_ranges(l, j.first, rr); k < nr; ++k)
+                madvise((void*) (rr[k].first & ~(uintptr_t) 4095), rr[k].second + (rr[k].first & 4095), MADV_WILLNEED);
         }
 #endif
         const int nt = (int) std::min<size_t>(8, jobs.size());
@@ -1136,10 +1235,10 @@ struct Model::Impl {
             for (int e = 0; e < g.n_expert; ++e)
                 if (l.slot_of[(size_t) e] >= 0) res[(size_t) l.slot_of[(size_t) e]] = e;
             auto cmp = [&](const uint8_t* b, int e, const char* where) {
-                const uint8_t *fg = pk.data(*l.t_gu) + (size_t) e * l.gub, *fd = pk.data(*l.t_dn) + (size_t) e * l.db;
+                const uint8_t *fg = f_gate(l, e), *fu = f_up(l, e), *fd = f_down(l, e);
                 size_t n = 0, first = (size_t) -1;
                 for (size_t i = 0; i < l.gub; ++i)
-                    if (b[i] != fg[i]) {
+                    if (b[i] != (i < l.tr[1] ? fg[i] : fu[i - l.tr[1]])) {
                         ++n;
                         first = std::min(first, i);
                     }
@@ -1357,14 +1456,19 @@ struct Model::Impl {
         prof_cnt.assign((size_t) g.n_layer * g.n_expert, 0);
         h_rl.assign((size_t) g.n_expert, 0.0f);
         L.resize((size_t) NL);
+        split_layout = !pk.get("blk.0.ffn_gate_up_exps.weight") && pk.get("blk.0.ffn_gate_exps.weight");
+        if (split_layout)
+            std::fprintf(stderr, "maya-ik2: the GGUF's layout: llama.cpp PR #32187's (gate and up apart; its short "
+                                 "convs' residual and scale unfolded, its rel table transposed at the load)\n");
         if (!split(err)) return false;
         // the embedding table in RAM (a row a token decoded on the host)
         {
             const Tensor* t = need("token_embd.weight", err);
             if (!t) return false;
             tok_type = type_id(t->type);
-            if ((tok_type != 13 && tok_type != 14 && tok_type != kF32) || t->n(0) != g.n_embd || t->n(1) != g.n_vocab) {
-                err = "token_embd.weight: " + t->type + ", Q5_K / Q6_K / F32 rows of n_embd expected";
+            if ((tok_type != 12 && tok_type != 13 && tok_type != 14 && tok_type != kF32) || t->n(0) != g.n_embd ||
+                t->n(1) != g.n_vocab) {
+                err = "token_embd.weight: " + t->type + ", Q4_K / Q5_K / Q6_K / F32 rows of n_embd expected";
                 return false;
             }
             tok_row = (size_t) t->bytes / (size_t) g.n_vocab;
@@ -1743,6 +1847,7 @@ struct Model::Impl {
             if (!cx.init(l.tg, l.td, E, ff, err)) return false;
             cx.base = tmp.data();
             cx.blob = l.blob;
+            cx.tr_up = l.tr[1];
             cx.tr_down = l.tr[2];
             int r = 0;
             for (int j = 0; j < nu; ++j) {
@@ -1900,7 +2005,8 @@ struct Model::Impl {
             return false;
         }
         const uint8_t* row = tok_embd.data() + (size_t) id * tok_row;
-        if (tok_type == 13) dequantize_row_q5_K(row, h_x, E);
+        if (tok_type == 12) dequantize_row_q4_K(row, h_x, E);
+        else if (tok_type == 13) dequantize_row_q5_K(row, h_x, E);
         else if (tok_type == 14) dequantize_row_q6_K(row, h_x, E);
         else std::memcpy(h_x, row, (size_t) E * 4);
         int nb = 0;
@@ -2850,7 +2956,8 @@ struct Model::Impl {
             }
             const uint8_t* row = tok_embd.data() + (size_t) ids[t] * tok_row;
             float* dst = h_xw + (size_t) t * E;
-            if (tok_type == 13) dequantize_row_q5_K(row, dst, E);
+            if (tok_type == 12) dequantize_row_q4_K(row, dst, E);
+            else if (tok_type == 13) dequantize_row_q5_K(row, dst, E);
             else if (tok_type == 14) dequantize_row_q6_K(row, dst, E);
             else std::memcpy(dst, row, (size_t) E * 4);
         }
@@ -3705,7 +3812,8 @@ struct Model::Impl {
                 }
                 const uint8_t* row = tok_embd.data() + (size_t) ids[t] * tok_row;
                 float* dst = in.h + (size_t) t * E;
-                if (tok_type == 13) dequantize_row_q5_K(row, dst, (int64_t) E);
+                if (tok_type == 12) dequantize_row_q4_K(row, dst, (int64_t) E);
+                else if (tok_type == 13) dequantize_row_q5_K(row, dst, (int64_t) E);
                 else if (tok_type == 14) dequantize_row_q6_K(row, dst, (int64_t) E);
                 else std::memcpy(dst, row, E * 4);
             }
@@ -3845,8 +3953,9 @@ struct Model::Impl {
                     const uint8_t* bounce = gp.h_swap + q++ * gp.blob_max;
                     if (mv.rs < l.n_copy) std::memcpy(l.ram + (size_t) mv.rs * l.blob, bounce, l.blob);
                     else {   // (the RAM slot now names cold's place in the files)
-                        l.cex.fgu[(size_t) (mv.rs - l.n_copy)] = pk.data(*l.t_gu) + (size_t) mv.cold * l.gub;
-                        l.cex.fdn[(size_t) (mv.rs - l.n_copy)] = pk.data(*l.t_dn) + (size_t) mv.cold * l.db;
+                        l.cex.fgu[(size_t) (mv.rs - l.n_copy)] = f_gate(l, mv.cold);
+                        l.cex.fup[(size_t) (mv.rs - l.n_copy)] = f_up(l, mv.cold);
+                        l.cex.fdn[(size_t) (mv.rs - l.n_copy)] = f_down(l, mv.cold);
                     }
                 }
                 std::lock_guard<std::mutex> lk(gp.sw_mu);
@@ -4119,7 +4228,8 @@ struct Model::Impl {
             }
             const uint8_t* row = tok_embd.data() + (size_t) ids[i] * tok_row;
             float* dst = h_xw + (size_t) i * E;
-            if (tok_type == 13) dequantize_row_q5_K(row, dst, E);
+            if (tok_type == 12) dequantize_row_q4_K(row, dst, E);
+            else if (tok_type == 13) dequantize_row_q5_K(row, dst, E);
             else if (tok_type == 14) dequantize_row_q6_K(row, dst, E);
             else std::memcpy(dst, row, (size_t) E * 4);
             mrows[i].seq = sq[i];

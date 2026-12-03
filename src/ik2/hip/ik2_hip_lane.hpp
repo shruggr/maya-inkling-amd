@@ -14,18 +14,20 @@
 
 namespace ik2hip {
 
-/// A layer's experts outside VRAM, by RAM slot r: below n_copy copied into RAM, at base + r blob - its fused gate | up
-/// matrix (2 n_ff rows of n_embd) at 0, its down matrix (n_embd rows of n_ff) at tr_down; from n_copy on in place in
-/// the model's files (--mmap-experts: the page cache, or the disk), the two matrices at fgu / fdn[r - n_copy]
+/// A layer's experts outside VRAM, by RAM slot r: below n_copy copied into RAM, at base + r blob - its gate matrix
+/// (n_ff rows of n_embd) at 0, its up matrix at tr_up (right after it), its down matrix (n_embd rows of n_ff) at
+/// tr_down; from n_copy on in place in the model's files (--mmap-experts: the page cache, or the disk), the three
+/// matrices at fgu / fup / fdn[r - n_copy] (a fused gate | up tensor's: fup = fgu + n_ff rows; PR #32187's: apart)
 struct CpuExperts {
     strata::ds4::gguf::IqCpu f;
     const uint8_t* base = nullptr;
-    size_t blob = 0, tr_down = 0;
+    size_t blob = 0, tr_up = 0, tr_down = 0;
     int n_copy = 1 << 30;
-    std::vector<const uint8_t*> fgu, fdn;
+    std::vector<const uint8_t*> fgu, fup, fdn;
     float beta = 4.0f, lb = 25.0f;
     bool init(int tg, int td, int n_embd, int n_ff, std::string& err);
     const uint8_t* gu(int r) const { return r < n_copy ? base + (size_t) r * blob : fgu[(size_t) (r - n_copy)]; }
+    const uint8_t* up(int r) const { return r < n_copy ? base + (size_t) r * blob + tr_up : fup[(size_t) (r - n_copy)]; }
     const uint8_t* dn(int r) const { return r < n_copy ? base + (size_t) r * blob + tr_down : fdn[(size_t) (r - n_copy)]; }
 };
 

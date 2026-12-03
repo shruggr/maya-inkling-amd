@@ -28,7 +28,8 @@
 #include <map>
 #include <sstream>
 
-extern "C" void dequantize_row_q5_K(const void* x, float* y, int64_t k);   // (ggml-quants: the anchor's embedding row)
+extern "C" void dequantize_row_q4_K(const void* x, float* y, int64_t k);   // (ggml-quants: the anchor's embedding row)
+extern "C" void dequantize_row_q5_K(const void* x, float* y, int64_t k);
 extern "C" void dequantize_row_q6_K(const void* x, float* y, int64_t k);
 
 namespace ik2hip {
@@ -38,7 +39,7 @@ namespace iq = strata::ds4::gguf::iq;
 
 namespace {
 
-constexpr int kF32 = 0, kQ5K = 13;
+constexpr int kF32 = 0, kQ4K = 12, kQ5K = 13;
 constexpr int kFeed = 16;   // positions a feed step (ds4_iq's GEMVs take 16 columns)
 
 std::atomic<int> g_err{0};
@@ -1555,9 +1556,9 @@ struct Dspark::Impl {
                 err = o.target_pack + ": token_embd / token_embd_norm are not the target's";
                 return false;
             }
-            tok_type = t->type == "Q5_K" ? kQ5K : t->type == "Q6_K" ? iq::kQ6_K : t->type == "F32" ? kF32 : -1;
+            tok_type = t->type == "Q4_K" ? kQ4K : t->type == "Q5_K" ? kQ5K : t->type == "Q6_K" ? iq::kQ6_K : t->type == "F32" ? kF32 : -1;
             if (tok_type < 0) {
-                err = "token_embd.weight: " + t->type + ", Q5_K / Q6_K / F32 expected";
+                err = "token_embd.weight: " + t->type + ", Q4_K / Q5_K / Q6_K / F32 expected";
                 return false;
             }
             tok_embd = tp.data(*t);
@@ -1938,7 +1939,8 @@ struct Dspark::Impl {
         {
             const uint8_t* row = tok_embd + (size_t) anchor * tok_row;
             float* hx = pin ? pin_x : h_x.data();   // (pinned: the last draft's copies are done - it synced at its end)
-            if (tok_type == kQ5K) dequantize_row_q5_K(row, hx, E);
+            if (tok_type == kQ4K) dequantize_row_q4_K(row, hx, E);
+            else if (tok_type == kQ5K) dequantize_row_q5_K(row, hx, E);
             else if (tok_type == iq::kQ6_K) dequantize_row_q6_K(row, hx, E);
             else std::memcpy(hx, row, (size_t) E * 4);
             if (wall) {

@@ -1,5 +1,7 @@
 """tools/ik2/pack_gguf.py - maya-ik2's pack for an Inkling 2 GGUF set (Thinking Machines' Inkling 2 Small,
-the GGUF's `inkling2` layout: unsloth's UD-Q2_K_XL build), beside the model's files (no weights copied).
+the GGUF's `inkling2` architecture) in either of its two layouts - unsloth's (UD-Q2_K_XL: the routed experts' gate and
+up fused, `ffn_gate_up_exps`) or llama.cpp PR #32187's (peasantsmith's IQ2_XXS-mix: `ffn_gate_exps` and `ffn_up_exps`
+apart, other names for a few small tensors, which the engine maps) - beside the model's files (no weights copied).
 
     python tools/ik2/pack_gguf.py --model ~/models/Inkling-2-Small-GGUF/UD-Q2_K_XL [--log-floor 8192]
 
@@ -151,8 +153,16 @@ def main() -> int:
         lines.append("t %s %s %d %d %d %s" % (name, TYPES[typ][0], i, off, nbytes(typ, dims), " ".join(map(str, dims))))
     E, ff, ne = geo["n_embd"], geo["n_ff_exp"], geo["n_expert"]
     need = {"token_embd.weight": [E, geo["n_vocab"]], "output.weight": [E, geo["n_vocab"]]}
+    split = "blk.0.ffn_gate_up_exps.weight" not in tensors and "blk.0.ffn_gate_exps.weight" in tensors
     for il in range(geo["n_layer"]):
-        need["blk.%d.ffn_gate_up_exps.weight" % il] = [E, 2 * ff, ne]
+        if split:   # (PR #32187's: gate and up apart, of one type a layer - an expert's blob takes them as one)
+            need["blk.%d.ffn_gate_exps.weight" % il] = [E, ff, ne]
+            need["blk.%d.ffn_up_exps.weight" % il] = [E, ff, ne]
+            g_, u_ = tensors.get("blk.%d.ffn_gate_exps.weight" % il), tensors.get("blk.%d.ffn_up_exps.weight" % il)
+            if g_ and u_ and g_[0] != u_[0]:
+                raise SystemExit("blk.%d: gate %s and up %s, one type expected" % (il, TYPES[g_[0]][0], TYPES[u_[0]][0]))
+        else:
+            need["blk.%d.ffn_gate_up_exps.weight" % il] = [E, 2 * ff, ne]
         need["blk.%d.ffn_down_exps.weight" % il] = [ff, E, ne]
         need["blk.%d.ffn_gate_inp.weight" % il] = [E, ne]
     for n, dims in need.items():
@@ -168,8 +178,9 @@ def main() -> int:
     text.append("model_dir %s" % model)
     (out / "inkling2.txt").write_text("\n".join(text) + "\n")
     (out / "tensors.txt").write_text("\n".join(lines) + "\n")   # (last: the file the engine looks for)
-    print("%s: %d tensors from %d files, %d layers, log_scaling_n_floor %d" %
-          (out, len(tensors), len(gs), geo["n_layer"], geo["log_scaling_n_floor"]))
+    print("%s: %d tensors from %d files, %d layers, log_scaling_n_floor %d, %s" %
+          (out, len(tensors), len(gs), geo["n_layer"], geo["log_scaling_n_floor"],
+           "llama.cpp PR #32187's layout (gate and up apart)" if split else "unsloth's layout (gate | up fused)"))
     return 0
 
 

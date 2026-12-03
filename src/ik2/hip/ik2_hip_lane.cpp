@@ -116,8 +116,8 @@ void cpu_experts(hy4::Lane& lane, const CpuExperts& ex, const std::vector<CpuEnt
         const int i = it / h_chunks, r0 = (it % h_chunks) * kRowChunk, r1 = std::min(F, r0 + kRowChunk);
         const void* act = sc.act.data();
         float* o = sc.gu.data() + (size_t) i * 2 * F;
-        const uint8_t* gate = ex.gu(entries[(size_t) i].slot);
-        iqc::iq_cpu_gate_up(f, gate, gate + (size_t) F * f.gu_row, &act, 1, &o, r0, r1, 0.0f);
+        const int slot = entries[(size_t) i].slot;
+        iqc::iq_cpu_gate_up(f, ex.gu(slot), ex.up(slot), &act, 1, &o, r0, r1, 0.0f);
     });
     lane.parallel_for(n, [&](int i) {
         iqc::iq_cpu_quant(f.d_act, sc.gu.data() + (size_t) i * 2 * F, F, sc.hq.data() + (size_t) i * f.h_bytes);
@@ -127,7 +127,12 @@ void cpu_experts(hy4::Lane& lane, const CpuExperts& ex, const std::vector<CpuEnt
         const int i = it / gu_chunks, r0 = (it % gu_chunks) * kRowChunk, r1 = std::min(2 * F, r0 + kRowChunk);
         const void* act = sc.act.data();
         float* o = sc.gu.data() + (size_t) i * 2 * F;
-        iqc::iq_cpu_rows(f.tg, ex.gu(entries[(size_t) i].slot), f.gu_row, E, &act, 1, &o, r0, r1);
+        const int slot = entries[(size_t) i].slot;   // (gate's rows below F, up's from F: a chunk of each, or across)
+        if (r0 < F) iqc::iq_cpu_rows(f.tg, ex.gu(slot), f.gu_row, E, &act, 1, &o, r0, std::min(r1, F));
+        if (r1 > F) {
+            float* ou = o + F;
+            iqc::iq_cpu_rows(f.tg, ex.up(slot), f.gu_row, E, &act, 1, &ou, std::max(r0, F) - F, r1 - F);
+        }
     });
     // SITU in place over the gate half, then h as the down's activation type
     lane.parallel_for(n, [&](int i) {
@@ -258,8 +263,8 @@ void cpu_experts_rows(hy4::Lane& lane, const CpuExperts& ex, const std::vector<C
     lane.parallel_for(U * h_chunks, [&](int it) {
         const int u = it / h_chunks, r0 = (it % h_chunks) * kRowChunk, r1 = std::min(F, r0 + kRowChunk);
         const int q0 = sc.ustart[(size_t) u], nt = sc.ustart[(size_t) u + 1] - q0;
-        const uint8_t* gate = ex.gu(sc.uslot[(size_t) u]);
-        iqc::iq_cpu_gate_up(f, gate, gate + (size_t) F * f.gu_row, sc.ap.data() + q0, nt, sc.gp.data() + q0, r0, r1, 0.0f);
+        const int slot = sc.uslot[(size_t) u];
+        iqc::iq_cpu_gate_up(f, ex.gu(slot), ex.up(slot), sc.ap.data() + q0, nt, sc.gp.data() + q0, r0, r1, 0.0f);
     }, aff ? &sc.nof_gu : nullptr);
     lap(1);
     if (quant_splits(F, f.h_bytes) && n <= 256) {
@@ -329,9 +334,8 @@ void cpu_experts_prefetch(hy4::Lane& lane, const CpuExperts& ex, const int* slot
         if (stopped()) return;
         if (c < h_chunks) {
             const int r0 = c * kRowChunk, r1 = std::min(F, r0 + kRowChunk);
-            const uint8_t* g = ex.gu(slots[u]);
-            touch(g + (size_t) r0 * f.gu_row, (size_t) (r1 - r0) * f.gu_row);
-            touch(g + (size_t) (F + r0) * f.gu_row, (size_t) (r1 - r0) * f.gu_row);
+            touch(ex.gu(slots[u]) + (size_t) r0 * f.gu_row, (size_t) (r1 - r0) * f.gu_row);
+            touch(ex.up(slots[u]) + (size_t) r0 * f.gu_row, (size_t) (r1 - r0) * f.gu_row);
         } else {
             const int r0 = (c - h_chunks) * kRowChunk, r1 = std::min(E, r0 + kRowChunk);
             touch(ex.dn(slots[u]) + (size_t) r0 * f.d_row, (size_t) (r1 - r0) * f.d_row);
