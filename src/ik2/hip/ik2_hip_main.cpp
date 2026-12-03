@@ -1531,6 +1531,9 @@ int usage() {
                  "                      (on), or the most routed that fit copied into RAM and the rest in place (off;\n"
                  "                      auto, the default, the same here: maya-ds4's copies none unless all fit)\n"
                  "  --tokens-file F     (tests) a prompt a line; with --profile-out: a corpus' routings\n"
+                 "  --score F           (tests) a text a line (ids), token by token through the decode path: each\n"
+                 "                      position's log-prob of the next token (NLL, top-1); --score-out DIR: every\n"
+                 "                      position's log-probs (F32, the unpadded vocabulary a row) and a TSV a text\n"
                  "  --serve             the server's line protocol on stdin / stdout (docs/INKLING2_AMD.md, \"Serving\")\n"
                  "  --rewind N          positions a rewind may go back without reading the prompt again (default 4096)\n"
                  "  --short-prompt N    (serve) a prompt's unread tokens up to N take the decode path (default 4: measured,\n"
@@ -1573,7 +1576,7 @@ int main(int argc, char** argv) {
     // the ids that end an answer: 200006, <|content_model_end_sampling|> - the model's end of sequence (the GGUF's
     // tokenizer.ggml.eos_token_id, config.json's eos_token_id), which ends its turn - and 199999, <|endoftext|>
     std::vector<int> stops = {200006, 199999};
-    std::string rewind_test, tokens_file, window_test, prompts_file, multi_check;
+    std::string rewind_test, tokens_file, window_test, prompts_file, multi_check, score_file, score_out;
     bool ab = false;
     // (tests) --sweep VAR=v1,v2,..: the drafted decode of each prompt with each value of the IK2_HIP_* override VAR,
     // --sweep-rounds times (ABBA order); several --sweep: one after the other, each VAR unset after its own
@@ -1649,6 +1652,8 @@ int main(int argc, char** argv) {
             o.mmap_experts = v == "on" ? 1 : v == "off" ? 0 : -1;
         }
         else if (a == "--tokens-file") tokens_file = val();
+        else if (a == "--score") score_file = val();
+        else if (a == "--score-out") score_out = val();
         else if (a == "--rewind") o.rewind = std::atoi(val().c_str());
         else if (a == "--short-prompt") short_n = std::atoi(val().c_str());
         else if (a == "--eos") stops = int_list(val());
@@ -1694,17 +1699,17 @@ int main(int argc, char** argv) {
         }
     }
     if (o.pack.empty() || (parities.empty() && tokens.empty() && !serving && rewind_test.empty() && tokens_file.empty() &&
-                           window_test.empty() && prompts_file.empty() && multi_check.empty()))
+                           window_test.empty() && prompts_file.empty() && multi_check.empty() && score_file.empty()))
         return usage();
     std::string err;
     // (--tokens-file, a corpus' routings - maya-ds4's --profile-run: the pack's profile only read, the run's counts
     //  to --profile-out alone)
-    if (!tokens_file.empty()) o.profile_readonly = true;
+    if (!tokens_file.empty() || !score_file.empty()) o.profile_readonly = true;
     // the drafter: with --serve and the plain decode (the tests run without it); its index missing: none, said so
     // (--dspark: on drafts, off loads it for the requests that ask, none leaves it out; idle: loaded, never asked)
     if (dspark != "on" && dspark != "off" && dspark != "none" && dspark != "idle") return usage();
     const bool drafting = dspark != "none" && parities.empty() && rewind_test.empty() && !short_bench &&
-                          tokens_file.empty();
+                          tokens_file.empty() && score_file.empty();
     if (drafting) {
         if (dspark_index.empty()) {
             std::fprintf(stderr, "maya-ik2: no drafter given (--dspark-index): decoding without drafts\n");
@@ -1738,6 +1743,80 @@ int main(int argc, char** argv) {
     std::printf("loaded in %.1f s, %.1f GB of VRAM\n", model.stats().load_s, model.stats().vram_gb);
     if (model.dspark()) std::printf("the DSpark drafter: %.2f GB of VRAM on the last GPU%s\n", model.dspark_vram_gb(),
                                     dspark == "on" ? "" : " (fed, not asked)");
+    if (!score_file.empty()) {
+        // --score F (tests: a quant's quality on held-out text, two files compared on the same tokens): a text a line
+        // (ids), from an empty context a token a step through the decode path - the path that writes answers - and
+        // after each the log-softmax of its logits (the unpadded vocabulary): the next token's log-prob, the top
+        // token.  --score-out DIR: DIR/s<i>.lp (F32 rows, vocab() a position) and DIR/s<i>.tsv (pos, next, its
+        // log-prob, top, its log-prob, the entropy)
+        std::ifstream sf(score_file);
+        const int V = model.vocab();
+        std::vector<float> lg((size_t) V), lp((size_t) V);
+        double nll_all = 0;
+        int64_t n_all = 0, top_all = 0;
+        int si = 0;
+        const double t0 = now_s();
+        for (std::string line; std::getline(sf, line);) {
+            std::vector<int> ids = int_list(line);
+            if (ids.size() < 2) continue;
+            if ((int64_t) ids.size() > model.max_ctx()) ids.resize((size_t) model.max_ctx());
+            FILE* flp = nullptr;
+            FILE* ftsv = nullptr;
+            if (!score_out.empty()) {
+                const std::string b = score_out + "/s" + std::to_string(si);
+                flp = std::fopen((b + ".lp").c_str(), "wb");
+                ftsv = std::fopen((b + ".tsv").c_str(), "w");
+                if (!flp || !ftsv) {
+                    std::fprintf(stderr, "maya-ik2: --score-out %s: cannot write\n", score_out.c_str());
+                    return 1;
+                }
+            }
+            model.reset();
+            double nll = 0;
+            int64_t top1 = 0;
+            const double ts = now_s();
+            for (size_t p = 0; p + 1 < ids.size(); ++p) {
+                if (!model.forward(&ids[p], 1, (int64_t) p, lg.data(), err)) {
+                    std::fprintf(stderr, "maya-ik2: text %d position %zu: %s\n", si, p, err.c_str());
+                    return 1;
+                }
+                double mx = -1e300;
+                int am = 0;
+                for (int v = 0; v < V; ++v)
+                    if (lg[(size_t) v] > mx) mx = lg[(size_t) v], am = v;
+                double z = 0;
+                for (int v = 0; v < V; ++v) z += std::exp((double) lg[(size_t) v] - mx);
+                const double lz = mx + std::log(z);
+                double ent = 0;
+                for (int v = 0; v < V; ++v) {
+                    lp[(size_t) v] = (float) ((double) lg[(size_t) v] - lz);
+                    ent -= std::exp((double) lp[(size_t) v]) * (double) lp[(size_t) v];
+                }
+                const int nx = ids[p + 1];
+                const double l = nx >= 0 && nx < V ? (double) lp[(size_t) nx] : -1e9;
+                nll -= l;
+                top1 += am == nx;
+                if (flp) std::fwrite(lp.data(), 4, (size_t) V, flp);
+                if (ftsv) std::fprintf(ftsv, "%zu\t%d\t%.6f\t%d\t%.6f\t%.6f\n", p, nx, l, am, (double) lp[(size_t) am], ent);
+            }
+            if (flp) std::fclose(flp);
+            if (ftsv) std::fclose(ftsv);
+            const int64_t n = (int64_t) ids.size() - 1;
+            std::printf("score text %d: %lld positions, NLL %.5f a token (ppl %.4f), top-1 = next %.2f%%, %.1f tok/s\n", si,
+                        (long long) n, nll / (double) n, std::exp(nll / (double) n), 100.0 * (double) top1 / (double) n,
+                        (double) n / std::max(1e-9, now_s() - ts));
+            std::fflush(stdout);
+            nll_all += nll;
+            n_all += n;
+            top_all += top1;
+            ++si;
+        }
+        std::printf("score all: %d texts, %lld positions, NLL %.5f a token (ppl %.4f), top-1 = next %.2f%%, %.1f s\n", si,
+                    (long long) n_all, nll_all / (double) std::max<int64_t>(1, n_all),
+                    std::exp(nll_all / (double) std::max<int64_t>(1, n_all)),
+                    100.0 * (double) top_all / (double) std::max<int64_t>(1, n_all), now_s() - t0);
+        return 0;
+    }
     if (!tokens_file.empty()) {
         // --tokens-file F: a prompt a line (ids), each read from an empty context and --n-predict tokens decoded after
         // it - with --profile-out the routings of a corpus (data/expert-profile-ik2.bin)
