@@ -155,6 +155,23 @@ public:
     bool save_profile(std::string& err) const;
 
     int vocab() const;   // the unpadded vocabulary
+    int n_embd() const;  // the width of a position's row (an image encoder's rows must have it)
+    /// A request's pictures (the server's GENI): rows [n][n_embd()] F32, the image encoder's (maya-vision's), and
+    /// at[p] the row of context position p (-1: a token; the positions past at.size(): tokens).  A position with a row
+    /// reads it in place of its token's normed embedding - the model reads a picture's row as it is (upstream's
+    /// engine: src/ik2/ik2_main.cu, Pictures) - on every path a position goes through (a prompt's chunks, a token's
+    /// step, a window).  Set before the prompt is read, cleared (empty vectors) after it.
+    void set_pictures(std::vector<float> rows, std::vector<int> at);
+    /// VRAM for the image encoder while a request's pictures are encoded (the server's VLEND / VRECLAIM, between two
+    /// requests; IK2_HIP_VISION_LEND_MB at the load sets the size): the first GPU's last layers' VRAM experts that hold
+    /// it have an allocation of their own; lend() copies them into RAM and frees it (freed: its bytes; 0 when there is
+    /// none), reclaim() allocates it again and copies them back (false: not enough free yet - still lent).  Nothing
+    /// may run while lent; afterwards every expert is where and what it was.  lend_size(): the bytes it frees, 0: off
+    bool lend(size_t& freed, std::string& err);
+    bool reclaim(std::string& err);
+    bool lent() const;
+    size_t lend_size() const;
+    int lend_gpu() const;   // (the GPU it lends: the HIP device number)
     int64_t max_ctx() const;
     int eos() const;
     int layers() const;

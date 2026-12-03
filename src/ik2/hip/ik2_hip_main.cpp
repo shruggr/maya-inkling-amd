@@ -196,13 +196,23 @@ struct Lines {
 // GEN <max_new> [key=value ...] <id,id,...>: keys this engine does not use are taken and ignored
 // logit_bias=<id>:<bias>,... (OpenAI's logit_bias; the server's ignore_eos bans the end tokens with -100) -> bias, for
 // Model::set_logit_bias: added to the logits of every pick of the answer, on the device
-bool parse_gen(const std::string& line, mm3::sample::Req& r, float& cum, std::vector<std::pair<int, float>>& bias) {
+// GENI <max_new> [key=value ...] <pictures file> <id,id,...>: GEN with the request's pictures (serve/server.py's, as
+// upstream's maya-ik2 reads it) - the file the image encoder's rows, one an image token of the ids in order -> pics
+bool is_gen(const std::string& line) { return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0; }
+bool parse_gen(const std::string& line, mm3::sample::Req& r, float& cum, std::vector<std::pair<int, float>>& bias,
+               std::string& pics) {
     bias.clear();
-    std::istringstream is(line.substr(4));
+    pics.clear();
+    const bool geni = line.rfind("GENI ", 0) == 0;
+    std::istringstream is(line.substr(geni ? 5 : 4));
     if (!(is >> r.max_new)) return false;
     for (std::string tok; is >> tok;) {
         const size_t eq = tok.find('=');
         if (eq == std::string::npos) {
+            if (geni && pics.empty() && tok.find_first_not_of("0123456789,-") != std::string::npos) {
+                pics = tok;   // (the pictures' file comes before the ids)
+                continue;
+            }
             r.ids = int_list(tok);
             break;
         }
@@ -229,7 +239,98 @@ bool parse_gen(const std::string& line, mm3::sample::Req& r, float& cum, std::ve
             }
         }
     }
-    return !r.ids.empty();
+    return !r.ids.empty() && (!geni || !pics.empty());
+}
+
+// ---- VRAM for the image encoder (Model::lend): the server's VLEND / VRECLAIM between two requests (the GLM
+// engine's lines: "VLENT <bytes>", "VRECLAIMED", or "ERR <why>").  true: the line was one of them
+bool lend_line(ik2hip::Model& m, const std::string& line, bool idle) {
+    if (line != "VLEND" && line != "VRECLAIM") return false;
+    std::string err;
+    if (line == "VLEND") {
+        size_t freed = 0;
+        if (!idle) std::printf("ERR VLEND while a request runs\n");
+        else if (!m.lend(freed, err)) std::printf("ERR %s\n", err.c_str());
+        else std::printf("VLENT %zu\n", freed);
+    } else if (!m.reclaim(err)) {
+        std::printf("ERR %s\n", err.c_str());
+    } else {
+        std::printf("VRECLAIMED\n");
+    }
+    std::fflush(stdout);
+    return true;
+}
+// before a request reads its prompt: VRAM still lent taken back (the encoder's process may hold it a moment after it
+// ends), for up to 30 s
+bool reclaim_wait(ik2hip::Model& m, std::string& err) {
+    for (int i = 0; i < 300; ++i) {
+        if (!m.lent() || m.reclaim(err)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
+
+// ---- pictures (GENI): the image encoder's rows (maya-vision's SVE1 records back to back: int32 {magic 0x31455653,
+// n, nx, ny, n_embd} then [n][n_embd] F32), each in place of one image token of the prompt (Model::set_pictures).  A
+// picture's position is the same position only with the same row: sig, a hash of its row beside its token, keys the
+// prefix the context holds, the saved positions a rewind reaches, the same-prompt shortcut and the slot a request takes
+// (upstream's per-position signature) - so another picture in the same place reads as other text.  GEN: no rows, no sig
+// (empty), every position compared by its token alone, as before.
+int g_image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
+struct Pics {
+    std::vector<float> rows;    // [n][n_embd]
+    std::vector<int> at;        // a prompt position's row (-1: a token); empty: no pictures
+    std::vector<uint64_t> sig;  // a position's row hash (0: a token); empty: no pictures
+};
+uint64_t sig_at(const std::vector<uint64_t>& s, size_t i) { return i < s.size() ? s[i] : 0; }
+void trim_sig(std::vector<uint64_t>& s, size_t n) {
+    if (s.size() > n) s.resize(n);
+}
+// the rows of `path` for the image tokens of ids in order -> an error's text, or empty (upstream's load_pictures)
+std::string load_pictures(const std::string& path, const std::vector<int>& ids, int C, Pics& P) {
+    P = Pics();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "cannot read the pictures' file";
+    for (;;) {
+        int32_t h[5];
+        if (std::fread(h, 4, 5, f) != 5) break;
+        if (h[0] != 0x31455653 || h[1] <= 0 || h[4] != C) {
+            std::fclose(f);
+            P = Pics();
+            return "the pictures' file is not the image encoder's for this model (rows of " + std::to_string(h[4]) +
+                   ", the model's " + std::to_string(C) + ")";
+        }
+        const size_t at = P.rows.size(), n = (size_t) h[1] * (size_t) C;
+        P.rows.resize(at + n);
+        if (std::fread(P.rows.data() + at, 4, n, f) != n) {
+            std::fclose(f);
+            P = Pics();
+            return "the pictures' file is cut short";
+        }
+    }
+    std::fclose(f);
+    const size_t n_rows = P.rows.size() / (size_t) C;
+    P.at.assign(ids.size(), -1);
+    P.sig.assign(ids.size(), 0);
+    size_t k = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] != g_image_token) continue;
+        if (k >= n_rows) {
+            P = Pics();
+            return "the prompt has more image tokens than its pictures have rows";
+        }
+        P.at[i] = (int) k;
+        uint64_t hsh = 1469598103934665603ull;   // FNV-1a over the row's bytes
+        const uint8_t* b = (const uint8_t*) (P.rows.data() + k * (size_t) C);
+        for (size_t j = 0; j < (size_t) C * 4; ++j) hsh = (hsh ^ b[j]) * 1099511628211ull;
+        P.sig[i] = hsh | 1;
+        ++k;
+    }
+    if (k != n_rows) {
+        P = Pics();
+        return "the prompt's image tokens and its pictures' rows do not match";
+    }
+    return "";
 }
 
 // ---- plain sampling's row work in parallel (IK2_HIP_SAMPLE_THREADS, default 1: one thread as before; N > 1: N
@@ -896,6 +997,8 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
                 "experts=%d experts_vram=%d\n", (long long) m.max_ctx(), st.vram_gb + m.dspark_vram_gb(),
                 m.dspark() && drafting && spec_default ? 1 : 0, st.experts_all, st.experts_vram);
     std::printf("INFO logit_bias=1\n");   // (GEN logit_bias=<id>:<bias>,...: added to the logits of every pick)
+    if (m.lend_size() > 0)   // (the image encoder's room while it encodes: VLEND / VRECLAIM)
+        std::printf("INFO vision_lend=%zu vision_gpu=%d\n", m.lend_size(), m.lend_gpu());
     Drafting dr;
     dr.on = m.dspark() && drafting;
     if (rest0 >= 0) dr.rest0 = rest0;
@@ -903,21 +1006,27 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
     std::vector<float> lgw;
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
     std::fflush(stdout);
-    std::fprintf(stderr, "maya ik2 serve: GEN <max_new> [keys] <ids>; STOP, WRAP, QUIT\n");
+    std::fprintf(stderr, "maya ik2 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, WRAP, QUIT\n");
     Lines lines;
     lines.start();
     std::vector<int> held;   // the tokens the context holds
+    std::vector<uint64_t> held_sig;   // their picture rows' hashes (sig_at: 0 past its end - tokens)
     First first;
     std::vector<float> lg((size_t) m.vocab());
     unsigned long long counter = 0;
     std::string err;
     const bool gen_log = std::getenv("IK2_HIP_GEN_LOG") != nullptr;
+    // (tests, IK2_HIP_LAST_LOGITS=<path>: each request's prompt's last-position logits, [vocab] F32 soft-capped, into
+    //  <path>.<request number> - the prompt read with its logits copied out, as a sampled request's are)
+    const char* lg_dump = std::getenv("IK2_HIP_LAST_LOGITS");
     auto is_stop = [&](int t) { return std::find(stops.begin(), stops.end(), t) != stops.end(); };
     for (std::string line; lines.next(line);) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
-        if (line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, STOP, WRAP and QUIT)\n", line.substr(0, 40).c_str());
+        if (lend_line(m, line, true)) continue;
+        if (!is_gen(line)) {
+            std::printf("ERR unsupported command '%s' (GEN, GENI, VLEND, VRECLAIM, STOP, WRAP and QUIT)\n",
+                        line.substr(0, 40).c_str());
             std::fflush(stdout);
             continue;
         }
@@ -926,16 +1035,17 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
         mm3::sample::Req r;
         float cum = cum_default;
         std::vector<std::pair<int, float>> bias;
-        if (!parse_gen(line, r, cum, bias)) {
-            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...>\n");
+        std::string pics_path;
+        if (!parse_gen(line, r, cum, bias, pics_path)) {
+            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <pictures> <id,id,...>\n");
             std::fflush(stdout);
             continue;
         }
         const size_t n = r.ids.size();
         if (gen_log) {   // (IK2_HIP_GEN_LOG=1: the request's keys as they came, and as read - the tokens left out)
-            const size_t sp = line.find_last_of(' ');
-            std::fprintf(stderr, "maya ik2 serve: GEN%s -> temperature %g top_p %g top_k %d min_p %g penalised %d seed %llu, %zu prompt tokens\n",
-                         sp != std::string::npos && sp > 3 ? line.substr(3, sp - 3).c_str() : "", r.temperature, r.top_p, r.top_k,
+            const size_t sp = line.find_last_of(' '), k0 = line.find(' ');
+            std::fprintf(stderr, "maya ik2 serve: %s%s -> temperature %g top_p %g top_k %d min_p %g penalised %d seed %llu, %zu prompt tokens\n",
+                         line.substr(0, k0).c_str(), sp != std::string::npos && sp > k0 ? line.substr(k0, sp - k0).c_str() : "", r.temperature, r.top_p, r.top_k,
                          r.min_p, mm3::sample::penalised(r) ? 1 : 0, (unsigned long long) r.seed, n);
         }
         bool bad = false;
@@ -948,6 +1058,23 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
             std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n);
             std::fflush(stdout);
             continue;
+        }
+        if (!reclaim_wait(m, err)) {   // (VRAM lent to the image encoder and not back: the request cannot run)
+            std::printf("ERR the VRAM lent to the image encoder is not back: %s\n", err.c_str());
+            std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n);
+            std::fflush(stdout);
+            continue;
+        }
+        Pics pics;   // (GENI: the request's pictures)
+        if (!pics_path.empty()) {
+            const std::string perr = load_pictures(pics_path, r.ids, m.n_embd(), pics);
+            if (!perr.empty()) {
+                std::printf("ERR %s\n", perr.c_str());
+                std::fprintf(stderr, "ik2: the pictures: %s\n", perr.c_str());
+                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n);
+                std::fflush(stdout);
+                continue;
+            }
         }
         // the request's logit bias, before its prompt is read (the prompt's last row gives the answer's first token);
         // none: the last request's is cleared
@@ -962,11 +1089,15 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
         // latest saved position at or before it - the tokens from there are read again
         // (the prompt as it was last read: nothing is read, see First)
         const bool want_lg = r.temperature > 0.0f || mm3::sample::penalised(r);
+        // (a picture's position is held only with the same row: its hash beside its token)
         size_t lcp = 0;
-        while (lcp < held.size() && lcp < n && held[lcp] == r.ids[lcp]) ++lcp;
+        while (lcp < held.size() && lcp < n && held[lcp] == r.ids[lcp] && sig_at(held_sig, lcp) == sig_at(pics.sig, lcp))
+            ++lcp;
         const bool again = lcp == n && first.holds(n, bias, want_lg) && (size_t) m.rewind((int64_t) n) == n;
         const size_t from = again ? n : (size_t) m.rewind((int64_t) std::min(lcp, n - 1));
         held.resize(from);
+        trim_sig(held_sig, from);
+        m.set_pictures(std::move(pics.rows), std::move(pics.at));   // (GEN: none - the last request's cleared)
         const First was = again ? first : First();
         first.n = 0;
         const double t0 = now_s();
@@ -977,9 +1108,10 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
         };
         pp(from);
         bool ok = true, cancel = false;
+        const bool keep_lg = want_lg || lg_dump != nullptr;
         if (n - from <= (size_t) short_n) {
             for (size_t i = from; i < n && ok && !cancel; ++i) {
-                ok = m.forward(&r.ids[i], 1, (int64_t) i, i + 1 == n && want_lg ? lg.data() : nullptr, err);
+                ok = m.forward(&r.ids[i], 1, (int64_t) i, i + 1 == n && keep_lg ? lg.data() : nullptr, err);
                 cancel = lines.stop.load() || lines.wrap.load();
                 if (ok && (i + 1 - from) % 64 == 0) pp(i + 1);   // (maya-ds4's: a PP line every 64 tokens)
             }
@@ -989,17 +1121,25 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
                 pp(from + (size_t) done);
                 return !(lines.stop.load() || lines.wrap.load());
             });
-            ok = m.forward(&r.ids[from], (int) (n - from), (int64_t) from, want_lg ? lg.data() : nullptr, err);
+            ok = m.forward(&r.ids[from], (int) (n - from), (int64_t) from, keep_lg ? lg.data() : nullptr, err);
             m.set_progress(nullptr);
             cancel = ok && m.cancelled();
         }
         const double t1 = now_s();
+        m.set_pictures({}, {});   // (the answer's positions are tokens)
+        if (lg_dump != nullptr && ok && !cancel && from < n)
+            if (FILE* f = std::fopen((std::string(lg_dump) + "." + std::to_string(counter)).c_str(), "wb")) {
+                std::fwrite(lg.data(), 4, lg.size(), f);
+                std::fclose(f);
+            }
         held.assign(r.ids.begin(), r.ids.begin() + (long) m.end());
+        held_sig.assign(pics.sig.begin(), pics.sig.begin() + (long) std::min<size_t>(pics.sig.size(), held.size()));
         if (!ok) {
             std::printf("ERR %s\n", err.c_str());
             std::fprintf(stderr, "ik2: %s\n", err.c_str());
             m.reset();
             held.clear();
+            held_sig.clear();
         }
         if (!ok || cancel) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", n, (t1 - t0) * 1e3, from);
@@ -1066,6 +1206,7 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
                 std::fprintf(stderr, "ik2: %s\n", err.c_str());
                 m.reset();
                 held.clear();
+                held_sig.clear();
                 finish = "cancel";
                 break;
             }
@@ -1077,6 +1218,7 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
                         std::fprintf(stderr, "ik2: %s\n", err.c_str());
                         m.reset();
                         held.clear();
+                        held_sig.clear();
                     }
                 }
             }
@@ -1084,6 +1226,7 @@ int serve(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bool spe
             tok = out.back();
         }
         held.resize((size_t) std::min<int64_t>((int64_t) held.size(), m.end()));   // (the last token given out is not read yet)
+        trim_sig(held_sig, held.size());
         const double t2 = now_s();
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", produced, n, (t1 - t0) * 1e3, (t2 - t1) * 1e3, finish,
                     dr.accepted - d0.accepted, dr.offered - d0.offered, from);
@@ -1159,6 +1302,7 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
                 "experts=%d experts_vram=%d\n", (long long) m.max_ctx(), st.vram_gb + m.dspark_vram_gb(),
                 m.dspark() && drafting && spec_default ? 1 : 0, st.experts_all, st.experts_vram);
     std::printf("INFO logit_bias=1\n");
+    if (m.lend_size() > 0) std::printf("INFO vision_lend=%zu vision_gpu=%d\n", m.lend_size(), m.lend_gpu());
     std::printf("READY %lld stop multi=%d\n", (long long) m.max_ctx(), N);
     std::fflush(stdout);
     std::fprintf(stderr, "maya ik2 serve: %d conversations at once (--parallel): GEN needs rid=<id>; STOP <rid>\n", N);
@@ -1182,8 +1326,10 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
         std::mt19937_64 rng;
         Drafting d0;
         int64_t cpu0 = 0, ex0 = 0;
+        Pics pics;   // (GENI: the request's pictures - their rows go to the model when its prompt is read)
     };
     std::vector<std::vector<int>> held((size_t) N);
+    std::vector<std::vector<uint64_t>> held_sig((size_t) N);   // (each conversation's picture rows' hashes: see Pics)
     std::vector<long long> seq_rid((size_t) N, -1);
     std::vector<uint64_t> seq_used((size_t) N, 0);
     const bool slot_old = std::getenv("IK2_HIP_SLOT_OLD") && std::atoi(std::getenv("IK2_HIP_SLOT_OLD")) != 0;
@@ -1212,6 +1358,7 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
                              "generated in %.0f ms (%.1f tok/s), %s\n", a.rid, a.seq, a.r.ids.size(), a.from, a.produced,
                      (t2 - a.t1) * 1e3, t2 > a.t1 && a.read ? (double) a.produced / (t2 - a.t1) : 0.0, a.finish);
         held[(size_t) a.seq].resize((size_t) std::min<int64_t>((int64_t) held[(size_t) a.seq].size(), m.end_of(a.seq)));
+        trim_sig(held_sig[(size_t) a.seq], held[(size_t) a.seq].size());
         seq_rid[(size_t) a.seq] = -1;
         lines.forget(a.rid);
         a.done = true;
@@ -1247,8 +1394,10 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
             std::fflush(stdout);
             return true;
         }
-        if (!parse_gen(line, a->r, a->cum, a->bias)) {
-            std::printf("ERR %lld expected: GEN <max_new> [keys] <id,id,...>\n", a->rid);
+        std::string pics_path;
+        if (!parse_gen(line, a->r, a->cum, a->bias, pics_path)) {
+            std::printf("ERR %lld expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <pictures> <id,id,...>\n",
+                        a->rid);
             std::printf("DONE %lld 0 0 0.0 0.0 cancel 0 0 0 0 0\n", a->rid);
             std::fflush(stdout);
             return true;
@@ -1265,6 +1414,15 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
             std::fflush(stdout);
             return true;
         }
+        if (!pics_path.empty()) {
+            const std::string perr = load_pictures(pics_path, a->r.ids, m.n_embd(), a->pics);
+            if (!perr.empty()) {
+                std::printf("ERR %lld %s\n", a->rid, perr.c_str());
+                std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a->rid, n);
+                std::fflush(stdout);
+                return true;
+            }
+        }
         // The idle conversation to take: each idle one's tokens shared with the request (kept, not read again) against
         // its tokens past them (thrown away, read again if that conversation comes back) - the best balance, ties to the
         // least recently used.  An empty conversation (0 - 0) so beats overwriting a long one that shares only the
@@ -1275,7 +1433,8 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
             if (seq_rid[(size_t) s2] >= 0) continue;
             size_t l2 = 0;
             const std::vector<int>& h = held[(size_t) s2];
-            while (l2 < h.size() && l2 < n - 1 && h[l2] == a->r.ids[l2]) ++l2;
+            const std::vector<uint64_t>& hs = held_sig[(size_t) s2];
+            while (l2 < h.size() && l2 < n - 1 && h[l2] == a->r.ids[l2] && sig_at(hs, l2) == sig_at(a->pics.sig, l2)) ++l2;
             const long long v = slot_old ? (long long) l2 : (long long) l2 - (long long) (h.size() - l2);
             if (best < 0 || v > best_v || (v == best_v && seq_used[(size_t) s2] < seq_used[(size_t) best])) {
                 best = s2;
@@ -1296,17 +1455,21 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
         a.read = true;
         a.t0 = now_s();
         std::vector<int>& h = held[(size_t) a.seq];
+        std::vector<uint64_t>& hs = held_sig[(size_t) a.seq];
+        const std::vector<uint64_t> sig = std::move(a.pics.sig);
         const size_t n = a.r.ids.size();
-        bool ok = m.bind(a.seq, err) && m.set_logit_bias(a.bias, err);
+        bool ok = reclaim_wait(m, err) && m.bind(a.seq, err) && m.set_logit_bias(a.bias, err);
         a.want_lg = a.r.temperature > 0.0f || mm3::sample::penalised(a.r);
         First& fr = first[(size_t) a.seq];
         bool again = false;   // (the prompt as it was last read here: nothing to read, see First)
         size_t lcp = 0;
         if (ok) {
-            while (lcp < h.size() && lcp < n && h[lcp] == a.r.ids[lcp]) ++lcp;
+            while (lcp < h.size() && lcp < n && h[lcp] == a.r.ids[lcp] && sig_at(hs, lcp) == sig_at(sig, lcp)) ++lcp;
             again = lcp == n && fr.holds(n, a.bias, a.want_lg) && (size_t) m.rewind((int64_t) n) == n;
             a.from = again ? n : (size_t) m.rewind((int64_t) std::min(lcp, n - 1));
             h.resize(a.from);
+            trim_sig(hs, a.from);
+            m.set_pictures(std::move(a.pics.rows), std::move(a.pics.at));   // (GEN: none - the last request's cleared)
         }
         const First was = again ? fr : First();
         fr.n = 0;
@@ -1337,12 +1500,15 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
             }
         }
         a.t1 = now_s();
+        m.set_pictures({}, {});   // (the answers' positions are tokens)
         h.assign(a.r.ids.begin(), a.r.ids.begin() + (long) m.end());
+        hs.assign(sig.begin(), sig.begin() + (long) std::min(sig.size(), h.size()));
         if (!ok) {
             std::printf("ERR %lld %s\n", a.rid, err.c_str());
             std::fprintf(stderr, "ik2: %s\n", err.c_str());
             m.reset();
             h.clear();
+            hs.clear();
         }
         if (!ok || cancel) {
             a.finish = "cancel";
@@ -1395,8 +1561,10 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
                 break;
             }
             if (line.empty()) continue;
-            if (line.rfind("GEN ", 0) != 0) {
-                std::printf("ERR unsupported command '%s' (GEN, STOP, WRAP and QUIT)\n", line.substr(0, 40).c_str());
+            if (lend_line(m, line, idle)) continue;
+            if (!is_gen(line)) {
+                std::printf("ERR unsupported command '%s' (GEN, GENI, VLEND, VRECLAIM, STOP, WRAP and QUIT)\n",
+                            line.substr(0, 40).c_str());
                 std::fflush(stdout);
                 continue;
             }
@@ -1442,6 +1610,7 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
                 std::fprintf(stderr, "ik2: %s\n", err.c_str());
                 m.reset();
                 h.clear();
+                held_sig[(size_t) a.seq].clear();
                 a.finish = "cancel";
                 done_line(a);
                 continue;
@@ -1455,6 +1624,7 @@ int serve_multi(ik2hip::Model& m, const std::vector<int>& stops, int short_n, bo
                         std::fprintf(stderr, "ik2: %s\n", err.c_str());
                         m.reset();
                         h.clear();
+                        held_sig[(size_t) a.seq].clear();
                     }
                 }
             }
@@ -1536,6 +1706,8 @@ int usage() {
                  "                      position's log-probs (F32, the unpadded vocabulary a row) and a TSV a text\n"
                  "  --serve             the server's line protocol on stdin / stdout (docs/INKLING2_AMD.md, \"Serving\")\n"
                  "  --rewind N          positions a rewind may go back without reading the prompt again (default 4096)\n"
+                 "  --image-token ID    (--serve) the prompt's placeholder of a picture's row (GENI; default 200054, Inkling\n"
+                 "                      2's <|unused_200054|>)\n"
                  "  --short-prompt N    (serve) a prompt's unread tokens up to N take the decode path (default 4: measured,\n"
                  "                      the prompt path is faster from 5 tokens on)\n"
                  "  --eos a,b           (serve) the ids that end an answer (default 200006,199999)\n"
@@ -1655,6 +1827,7 @@ int main(int argc, char** argv) {
         else if (a == "--score") score_file = val();
         else if (a == "--score-out") score_out = val();
         else if (a == "--rewind") o.rewind = std::atoi(val().c_str());
+        else if (a == "--image-token") g_image_token = std::atoi(val().c_str());
         else if (a == "--short-prompt") short_n = std::atoi(val().c_str());
         else if (a == "--eos") stops = int_list(val());
         else if (a == "--rewind-test") rewind_test = val();

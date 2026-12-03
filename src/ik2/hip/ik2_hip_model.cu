@@ -337,6 +337,48 @@ struct Model::Impl {
     int tok_type = 0;
     size_t tok_row = 0;
     float* tok_norm = nullptr;       // (GPU 0)
+    // A request's pictures (Model::set_pictures): the image encoder's rows [n][E] F32 and each position's row (-1: a
+    // token; the positions past pic_at: tokens).  Empty: every position is its token's.
+    std::vector<float> pic_rows;
+    std::vector<int> pic_at;
+    // VRAM lent to the image encoder (the server's on-demand encoder, IK2_HIP_VISION_LEND_MB at the load: VLEND /
+    // VRECLAIM between two requests, the engine idle).  The first GPU's last layers whose experts hold the size asked
+    // (lend_l0 .. G[0].l1 - 1) have an allocation of their own (lend_dev); lend() copies their bytes into RAM
+    // (lend_host, pinned) and frees it, reclaim() allocates it again and copies them back - so the experts are where
+    // and what they were before, bit for bit.  Off (0): the experts in one allocation a GPU, as before.
+    int64_t lend_mib = 0;
+    int lend_l0 = -1;
+    uint8_t* lend_dev = nullptr;
+    uint8_t* lend_host = nullptr;
+    size_t lend_bytes = 0;
+    bool lent = false;
+    bool swap_hold = false;          // (the expert cache's movers start no new moves: lend() waits for them to finish)
+    // the pictures' rows of positions p0 .. p0 + T - 1 over their tokens' normed embeddings in dst (a row every ld
+    // floats, on GPU 0), queued on s after the norm: the model reads a picture's row as it is, without the norm
+    // (upstream's engine: src/ik2/ik2_main.cu, place_pictures).  Runs of consecutive rows go in one copy.
+    bool place_pictures(float* dst, size_t ld, int T, int64_t p0, cudaStream_t s, std::string& err) {
+        if (pic_at.empty() || p0 >= (int64_t) pic_at.size()) return true;
+        const size_t E = (size_t) g.n_embd;
+        for (int t = 0; t < T;) {
+            const int64_t p = p0 + t;
+            const int r = p < (int64_t) pic_at.size() ? pic_at[(size_t) p] : -1;
+            if (r < 0) {
+                ++t;
+                continue;
+            }
+            int n = 1;
+            while (t + n < T && p + n < (int64_t) pic_at.size() && pic_at[(size_t) (p + n)] == r + n) ++n;
+            if (ld == E)
+                CK(cudaMemcpyAsync(dst + (size_t) t * ld, pic_rows.data() + (size_t) r * E, sizeof(float) * E * n,
+                                   cudaMemcpyHostToDevice, s));
+            else
+                for (int i = 0; i < n; ++i)
+                    CK(cudaMemcpyAsync(dst + (size_t) (t + i) * ld, pic_rows.data() + (size_t) (r + i) * E,
+                                       sizeof(float) * E, cudaMemcpyHostToDevice, s));
+            t += n;
+        }
+        return true;
+    }
     Mat head;                        // (the last GPU)
     float *out_norm = nullptr, *out_res = nullptr;
     // pinned host buffers: a token's embedding, the hand-off between two GPUs, the routes, the lane's input and sum
@@ -541,6 +583,11 @@ struct Model::Impl {
                 gp.sw_cv.notify_all();
                 gp.sw_thread.join();
             }
+        if (!G.empty() && lend_dev) {
+            cudaSetDevice(G[0].dev);
+            cudaFree(lend_dev);
+        }
+        if (lend_host) cudaFreeHost(lend_host);
         for (Gpu& gp : G) {
             cudaSetDevice(gp.dev);
             for (void* p : gp.allocs) cudaFree(p);
@@ -938,9 +985,12 @@ struct Model::Impl {
     // layer's first ones, the layers in turn), each layer a spare slot more.  A GPU's experts are one allocation, which
     // the runtime rounds up to its granularity (gran, measured at the load)
     bool place(std::string& err) {
-        const uint64_t keep = (uint64_t) std::max<int64_t>(0, o.reserve_mib) << 20;
+        const uint64_t keep0 = (uint64_t) std::max<int64_t>(0, o.reserve_mib) << 20;
+        if (const char* v = std::getenv("IK2_HIP_VISION_LEND_MB")) lend_mib = std::max<int64_t>(0, std::atoll(v));
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
+            // (lending: the first GPU's experts in two allocations - one rounding more to keep room for)
+            const uint64_t keep = keep0 + (gi == 0 && lend_mib > 0 ? (uint64_t) gp.gran : 0);
             CK(cudaSetDevice(gp.dev));
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
@@ -1575,9 +1625,26 @@ struct Model::Impl {
                         std::string& err = e;
                         CK(cudaSetDevice(gp.dev));
                         uint8_t* at = nullptr;
-                        if (!gp.alloc(at, gp.expert_alloc, err)) return false;
+                        size_t main_b = gp.expert_alloc;
+                        if (gi == 0 && lend_mib > 0) {   // (the last layers holding lend_mib: their own allocation)
+                            const size_t want = (size_t) lend_mib << 20;
+                            size_t tail = 0;
+                            int l0 = gp.l1;
+                            while (l0 > gp.l0 && tail < want) {
+                                --l0;
+                                tail += L[(size_t) l0].blob * (size_t) (L[(size_t) l0].n_res + 1);
+                            }
+                            if (tail > 0 && L[(size_t) gp.l1 - 1].n_res > 0) {
+                                lend_l0 = l0;
+                                lend_bytes = tail;
+                                main_b -= tail;
+                                CK(cudaMalloc((void**) &lend_dev, lend_bytes));
+                            }
+                        }
+                        if (main_b > 0 && !gp.alloc(at, main_b, err)) return false;
                         for (int il = gp.l0; il < gp.l1; ++il) {
                             Layer& l = L[(size_t) il];
+                            if (gi == 0 && il == lend_l0) at = lend_dev;
                             if (!load_experts(l, gp, at, err)) return false;
                             at += l.blob * (size_t) (l.n_res + 1);
                             if (o.verbose) std::fprintf(stderr, "layer %d on GPU %d (%.0f s)\n", il, gp.dev, now_s() - t0);
@@ -2022,6 +2089,7 @@ struct Model::Impl {
             if (gi == 0) {
                 CK(cudaMemcpyAsync(gp.o, h_x, sizeof(float) * E, cudaMemcpyHostToDevice, gp.s));
                 k::rms(gp.o, (size_t) E, 1, E, tok_norm, g.eps, gp.cur, (size_t) E, gp.s);
+                if (!place_pictures(gp.cur, (size_t) E, 1, p, gp.s, err)) return false;
             } else {   // (the hand-off: the stream and the saved ones)
                 CK(cudaMemcpyAsync(gp.cur, h_state, sizeof(float) * E, cudaMemcpyHostToDevice, gp.s));
                 if (nb > 0)
@@ -2852,6 +2920,7 @@ struct Model::Impl {
         if (gi == 0) {
             CK(cudaMemcpyAsync(gp.w_xn, h_xw, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
             k::rms(gp.w_xn, E, T, (int) E, tok_norm, g.eps, gp.w_cb, E, gp.s);
+            if (!job_multi && !place_pictures(gp.w_cb, E, T, job_p, gp.s, err)) return false;
         } else {
             hk::wait_pull(f_hand + gi * kLine, v, gp.w_cb, gp.m_hand, (size_t) (1 + nb) * ldb, gp.s);
         }
@@ -3819,6 +3888,7 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(gp.c_o, in.h, sizeof(float) * TE, cudaMemcpyHostToDevice, gp.s));
             k::rms(gp.c_o, E, T, (int) E, tok_norm, g.eps, gp.c_cur, E, gp.s);
+            if (!place_pictures(gp.c_cur, E, T, p0, gp.s, err)) return false;
             CK(cudaStreamSynchronize(gp.s));
         } else {
             {
@@ -3992,7 +4062,7 @@ struct Model::Impl {
                 }
                 gp.sw_state = was == 2 ? 3 : 0;
             }
-            if (gp.sw_state == 0) {
+            if (gp.sw_state == 0 && !swap_hold) {
                 std::vector<std::pair<float, Gpu::Move>> c;
                 for (int il = gp.l0; il < gp.l1; ++il) {
                     Layer& l = L[(size_t) il];
@@ -4018,6 +4088,88 @@ struct Model::Impl {
             lk.unlock();
             gp.sw_cv.notify_all();
         }
+        return true;
+    }
+    // ---- lending (see lend_dev): the movers' moves in flight finished and their maps written first, none started
+    // until reclaim(); the bytes to RAM, the allocation freed.  -> the bytes freed (0: nothing to lend)
+    bool lend(size_t& freed, std::string& err) {
+        freed = 0;
+        if (lent) {
+            freed = lend_bytes;
+            return true;
+        }
+        if (lend_dev == nullptr || lend_bytes == 0) return true;
+        const double t0 = now_s();
+        swap_hold = true;
+        for (int i = 0;; ++i) {
+            if (!swap_poll(err)) return false;
+            bool idle = true;
+            for (Gpu& gp : G) {
+                std::lock_guard<std::mutex> lk(gp.sw_mu);
+                idle = idle && gp.sw_state == 0;
+            }
+            if (idle) break;
+            if (i > 20000) {
+                swap_hold = false;
+                err = "the expert cache's moves did not finish";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+        CK(cudaSetDevice(G[0].dev));
+        CK(cudaDeviceSynchronize());
+        const double t1 = now_s();
+        if (lend_host == nullptr) CK(cudaMallocHost((void**) &lend_host, lend_bytes));
+        const double t2 = now_s();
+        CK(cudaMemcpy(lend_host, lend_dev, lend_bytes, cudaMemcpyDeviceToHost));
+        const double t3 = now_s();
+        CK(cudaFree(lend_dev));
+        lend_dev = nullptr;
+        for (int il = lend_l0; il < G[0].l1; ++il) L[(size_t) il].experts = nullptr;   // (never read while lent)
+        lent = true;
+        freed = lend_bytes;
+        std::fprintf(stderr, "maya-ik2: lent %.0f MiB of GPU %d to the image encoder (layers %d .. %d's VRAM experts to "
+                             "RAM): moves settled %.0f ms, pinned %.0f ms, copied %.0f ms, freed %.0f ms\n",
+                     (double) lend_bytes / 1048576.0, G[0].dev, lend_l0, G[0].l1 - 1, (t1 - t0) * 1e3, (t2 - t1) * 1e3,
+                     (t3 - t2) * 1e3, (now_s() - t3) * 1e3);
+        return true;
+    }
+    // the lent bytes back where they were (false: the GPU has not that much free yet - still lent, try again)
+    bool reclaim(std::string& err) {
+        if (!lent) return true;
+        const double t0 = now_s();
+        CK(cudaSetDevice(G[0].dev));
+        uint8_t* d = nullptr;
+        const cudaError_t e = cudaMalloc((void**) &d, lend_bytes);
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            size_t fr = 0, tot = 0;
+            cudaMemGetInfo(&fr, &tot);
+            err = "GPU " + std::to_string(G[0].dev) + ": " + std::to_string(lend_bytes >> 20) + " MiB to take back, " +
+                  std::to_string(fr >> 20) + " MiB free (" + cudaGetErrorString(e) + ")";
+            return false;
+        }
+        const double t1 = now_s();
+        CK(cudaMemcpy(d, lend_host, lend_bytes, cudaMemcpyHostToDevice));
+        const double t2 = now_s();
+        lend_dev = d;
+        uint8_t* at = d;
+        for (int il = lend_l0; il < G[0].l1; ++il) {
+            Layer& l = L[(size_t) il];
+            l.experts = at;
+            at += l.blob * (size_t) (l.n_res + 1);
+        }
+        // (the pinned copy: freed - RAM only while lent; IK2_HIP_LEND_KEEP_HOST=1 keeps it for the next picture)
+        static const bool keep_host = std::getenv("IK2_HIP_LEND_KEEP_HOST") && std::atoi(std::getenv("IK2_HIP_LEND_KEEP_HOST"));
+        if (!keep_host) {
+            CK(cudaFreeHost(lend_host));
+            lend_host = nullptr;
+        }
+        lent = false;
+        swap_hold = false;
+        std::fprintf(stderr, "maya-ik2: took back %.0f MiB of GPU %d from the image encoder: allocated %.0f ms, copied %.0f ms, "
+                             "the rest %.0f ms\n", (double) lend_bytes / 1048576.0, G[0].dev, (t1 - t0) * 1e3,
+                     (t2 - t1) * 1e3, (now_s() - t2) * 1e3);
         return true;
     }
     // after a prompt: the movers run whole batches until the prompt's hottest RAM experts are in VRAM (a few rounds:
@@ -4550,6 +4702,7 @@ Model::~Model() = default;
 
 bool Model::load(const Options& o, std::string& err) { return m->load(o, err); }
 bool Model::forward(const int* ids, int n, int64_t pos0, float* logits_out, std::string& err) {
+    if (m->lent && !m->reclaim(err)) return false;   // (VRAM lent to the image encoder: back before anything runs)
     if (pos0 != m->n_end) {
         err = "forward at position " + std::to_string(pos0) + ": the context ends at " + std::to_string(m->n_end) +
               " (this version runs forward only: reset() first)";
@@ -4587,6 +4740,7 @@ int64_t Model::end_of(int s) const {
     return s >= 0 && s < (int) m->seqs.size() ? m->seqs[(size_t) s].n_end : -1;
 }
 bool Model::step_multi(const int* seqs, const int* ids, int n, float* rows, std::string& err) {
+    if (m->lent && !m->reclaim(err)) return false;
     std::vector<float> lg((size_t) n * m->g.n_vocab_unpadded);
     if (!m->step_multi(seqs, ids, n, rows ? rows : lg.data(), err)) return false;
     return true;
@@ -4633,9 +4787,20 @@ bool Model::save_profile(std::string& err) const {
     return write(o.profile, all);
 }
 int Model::vocab() const { return m->g.n_vocab_unpadded; }
+int Model::n_embd() const { return m->g.n_embd; }
+bool Model::lend(size_t& freed, std::string& err) { return m->lend(freed, err); }
+bool Model::reclaim(std::string& err) { return m->reclaim(err); }
+bool Model::lent() const { return m->lent; }
+size_t Model::lend_size() const { return m->lend_bytes; }
+int Model::lend_gpu() const { return m->G.empty() ? -1 : m->G[0].dev; }
+void Model::set_pictures(std::vector<float> rows, std::vector<int> at) {
+    m->pic_rows = std::move(rows);
+    m->pic_at = std::move(at);
+}
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::eos() const { return m->g.eos; }
 bool Model::window(const int* ids, int T, int64_t pos0, int* tops, float* logits_rows, std::string& err) {
+    if (m->lent && !m->reclaim(err)) return false;
     if (T < 1 || T > window_max() || pos0 != m->n_end || pos0 + T > m->o.max_ctx) {
         err = "window of " + std::to_string(T) + " at " + std::to_string(pos0) + ": the context ends at " +
               std::to_string(m->n_end) + ", a window is 1 .. " + std::to_string(window_max()) + " rows";
