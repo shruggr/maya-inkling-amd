@@ -1,28 +1,160 @@
-<p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
+<h1 align="center">Inkling 2 Small on AMD GPUs</h1>
+
+<p align="center"><b>Thinking Machines' Inkling 2 Small (594B, ~17B active) on two to four AMD Radeon GPUs, at home</b><br>
+Linux · RDNA 4 · OpenAI- and Anthropic-compatible API · chat and live monitor in the browser · built on
+<a href="https://github.com/mw00/project-maya">Project Maya</a></p>
+
+This is a fork of [Project Maya](https://github.com/mw00/project-maya) with its own engine for
+[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) on AMD GPUs (`src/ik2/hip`). Maya's server,
+dashboard (chat, Models page, Monitor) and setup are kept as they are; the setup offers two models:
+
+- **Inkling 2 Small on AMD** (this project's engine): 2-4 AMD GPUs, RDNA 4 (RDNA 3 untested), Linux. The layers are
+  split across the GPUs; the experts used most stay in VRAM, the rest are computed on the CPU from RAM. With the
+  model's own DSpark drafter, tool calls, thinking, several conversations at once, up to a 1M context.
+  **Text only for now:** pictures are planned, not supported yet (the setup downloads no picture encoder for it).
+- **Inkling 2 Mini**: upstream Maya's experimental preview, as it was in Maya 1.1.72 (one NVIDIA GPU with 24 GB or
+  more, Linux). Not changed or tested here.
+
+Maya's other models (GLM, DeepSeek, MiniMax, Hy4, Qwen) are no longer in the setup's list: use
+[upstream Project Maya](https://github.com/mw00/project-maya) for them. Their code is still here, so a config of one
+of them keeps working.
+
+## Speed on the test PC
+
+Measured on one PC: **4x Radeon AI PRO R9700** (32 GB each, PCIe 5.0 x16), **Threadripper 9960X** (24 cores),
+**128 GB DDR5** (4 channels, 5600), Fedora 45, ROCm 10.1. Settings as the setup writes them on this PC: unsloth's
+UD-Q2_K_XL unless a row says otherwise, `--kv q8`, `--prefill-chunk 2048`, the RDNA 4 kernels on, layer split
+`12,24,36`, 600 MiB of VRAM kept free per GPU, the drafter on. The engine is this branch's (2026-12-02) unless a row
+says otherwise.
+
+**Writing an answer** (tokens/s; one request, 256-token cap, temperature 0, thinking off, the drafter on; 2
+conversations of 96K tokens configured; the mean of 3):
+
+| Conversation so far | ~2K tokens | ~32K tokens | ~64K tokens |
+| --- | ---: | ---: | ---: |
+| unsloth UD-Q2_K_XL | 41.3 | 40.9 | 35.0 |
+| peasantsmith IQ2_XXS-mix | 44.9 | 45.8 | 35.9 |
+
+Without drafts, one token takes 25.8 ms at 13K tokens of context, 27.8 ms at 64K, 30.8 ms at 128K and 34.9 ms at
+200K (about 39, 36, 32 and 29 tokens/s; one conversation of 256K configured; engine of 2026-11-27 - the later work
+did not change this path). How much the drafter adds depends on the text: copying a text back ran at ~110 tokens/s,
+150 random strings at ~38 (2026-11-24, earlier engines).
+
+**Reading a prompt** (unsloth's file, a fresh prompt): ~2K tokens at 1,285 tokens/s, ~32K at 2,721, ~64K at 2,797.
+Adding to a 39K-token conversation already read: 30 new tokens take 0.23 s, 300 take 0.71 s, 800 take 1.16 s, 1,600
+take 1.75 s.
+
+**Several conversations at once** (`--parallel N`): 2 / 4 / 8 requests together wrote 53 / 67 / 81 tokens/s in all
+(no drafts, 32K context, an earlier engine, 2026-11-21). A request alone still drafts.
+
+**Memory in use** (2 conversations of 96K): unsloth's file puts 9,651 of the 18,432 experts in VRAM and keeps 90 GiB
+of experts in RAM (the engine ~100 GiB of RAM in all); peasantsmith's puts 13,136 in VRAM, 38 GiB in RAM (the engine
+50-60 GiB). Loading takes about 4-7 minutes.
+
+**The two files compared** on 21,340 tokens of text written after both were made, read through this engine:
+perplexity 3.612 (unsloth) and 3.659 (peasantsmith, +1.3%), the right next token first 71.1% and 70.7% of the time.
+peasantsmith's is level on chat with thinking and tools, a little behind on prose and code. It is 27% smaller, needs
+half the RAM and was a little faster here (above). The setup's default is unsloth's.
+
+## Hardware and memory
+
+| | unsloth UD-Q2_K_XL (default) | peasantsmith IQ2_XXS-mix |
+| --- | ---: | ---: |
+| Download (+ the drafter, 3.4 GB) | 205 GB | 150 GB |
+| VRAM + RAM together, for the model | about 203 GiB | about 151 GiB |
+
+- **GPUs:** two to four AMD GPUs on Linux. Built and measured on RDNA 4 (Radeon AI PRO R9700, gfx1201). RDNA 3 (RX
+  7900 XT / XTX, gfx1100) is untested: the setup leaves the RDNA 4 kernels off there. Two or three GPUs are untested.
+- **Memory:** the figure above is the model's files, 8 GiB the engine leaves the rest of the PC and the drafter; the
+  context's cache comes on top (with `--kv q8`, about 4 GiB at 256K tokens, in VRAM). The 4x 32 GB + 128 GB PC above
+  holds unsloth's file with a 256K context. With less, the setup warns and goes on: the engine copies the most used
+  experts that fit into RAM and reads the others from the model's files on the SSD while it runs. Measured at a 1M
+  context on this PC (its RAM too small for all the experts there), answers were written at 47 tokens/s, against 61
+  at 512K where all of them fit in RAM, but prompts were read at ~50 tokens/s instead of ~800 (2026-11-21, earlier
+  engine). Use a
+  fast NVMe SSD.
+- **Disk:** the download above, plus the setup's build and the drafter's converted copy (about 2 GB).
+- **System:** Linux on x86-64, ROCm 7 or newer, g++, Python 3.10+, git, curl. The setup checks these and prints the
+  command for anything missing; it installs nothing system-wide.
+
+## Set it up
+
+```sh
+git clone https://github.com/shruggr/maya-inkling-amd.git && cd maya-inkling-amd
+./setup.sh --backend hip --model inkling-2-small
+```
+
+For peasantsmith's file: `--model inkling-2-small-iq2_xxs-mix`. Without `--model` the setup asks which model and
+which file. Useful options: `--gpus 0,1,2,3` (which GPUs), `--models-dir /path/on/nvme` (where the files go),
+`--context 131072`, `--parallel 2`, `--vram-reserve-mib 2048` (more VRAM left free: do this when a GPU also drives a
+display; the default is 600 MiB).
+
+What the setup does (it shows each download and asks first):
+
+1. checks the PC (the AMD GPUs, ROCm, VRAM and RAM) and asks for the context (it recommends one for your memory);
+2. installs its Python packages into `.venv` and gets llama.cpp's source at a pinned commit;
+3. builds the engine, `maya-ik2` (a few minutes);
+4. downloads the model's GGUF files from Hugging Face at a pinned revision (resumable; each file's size and sha256
+   checked) and the model's DSpark drafter (`mtp.safetensors`, 3.4 GB, from Thinking Machines' repo);
+5. converts the drafter to the engine's Q8_0 copy (about a minute) and builds the engine's index of the model files
+   (the weights stay where they are);
+6. writes `maya-inkling-2-small-hip.json` and starts the server. Open `http://127.0.0.1:8080`.
+
+What it writes into the config: the context, `--kv q8`, `--prefill-chunk 2048`, `--reserve-mib 600`,
+`--dspark on`; on RDNA 4 the environment `IK2_HIP_ATTN_FLASH=1 IK2_HIP_FLASH_TS=512 IK2_HIP_ATTN_MMA=1
+DS4_IQ_TC_RM=2`; and on GPUs of the same size an even layer split (`12,24,36` on four). Running the setup again keeps
+what you changed by hand. Details: [docs/INKLING2_AMD.md](docs/INKLING2_AMD.md#setting-it-up-2026-12-02).
+
+## Run it
+
+- `./maya.sh` starts the model set up last (Ctrl+C stops it); `./run-maya-inkling-2-small-hip.sh` starts that config.
+- The browser: `http://127.0.0.1:8080` - chat, the **Models** page, the **Monitor**.
+- The APIs: OpenAI's at `http://127.0.0.1:8080/v1` (model `inkling-2-small`), Anthropic's at
+  `http://127.0.0.1:8080/v1/messages`. Tool calls and thinking work through both.
+- **Context and conversations at once:** on the Models page (Inkling 2 Small's settings: context, answers at once,
+  GPUs, drafting, VRAM kept free), or `./maya.sh --setup --context 262144 --parallel 2`. Each conversation has its own
+  cache in VRAM, so each one more leaves fewer experts there. One conversation is the setup's default; this PC runs 2
+  with 96K each.
+- From another device: `./maya.sh --setup --host 0.0.0.0 --api-key <secret>`.
+
+## What is tested and what is not
+
+- **Tested** on the PC above: the engine against llama.cpp (`--parity`), the setup end to end from files already on
+  the disk with both files, the server with a question it thinks about, a tool call and its result, and Maya's own
+  server and installer tests.
+- **Not tested:** RDNA 3; two or three GPUs; GPUs of different sizes; NVIDIA (this project has no setup for Inkling 2
+  Small there); Windows (the setup refuses); the setup's download of the files
+  (the files were already here); the speed calibration (`--drafting measure`).
+- **Not supported yet:** pictures with Inkling 2 Small - text only for now; pictures are planned. (Inkling 2 Mini's
+  pictures, on upstream's engine, are as they were.)
+
+## Credits
+
+- **[Project Maya](https://github.com/mw00/project-maya)** by Peasant Smith ([@mw00](https://github.com/mw00)), with
+  [@needmorevram](https://github.com/needmorevram) and Maya's contributors: the server, the dashboard, the setup, the
+  shared kernels this engine runs on, and everything below the line. MIT License ([LICENSE](LICENSE)); its notices and
+  the model licence files stay with every copy.
+- **The AMD engine for Inkling 2 Small** (`src/ik2/hip`) and this fork: David ([shruggr](https://github.com/shruggr)).
+- **[Inkling 2](https://huggingface.co/thinkingmachines/Inkling-2-Small)** by Thinking Machines (Apache 2.0).
+- **The GGUF files:** [unsloth](https://huggingface.co/unsloth/Inkling-2-Small-GGUF) (UD-Q2_K_XL) and
+  [peasantsmith](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (IQ2_XXS-mix).
+- Built on [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), as Maya is.
+
+---
+
+<p align="center"><b>Below: Project Maya's own README</b>, as upstream had it when this fork was made (Maya 1.1.72).
+Its model list, numbers, quick start and links are upstream's: in this fork the setup offers the two Inkling 2 models
+only. Upstream's current README: <a href="https://github.com/mw00/project-maya">github.com/mw00/project-maya</a>.
+Translations: <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a>.</p>
+
+---
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>
 
 <h1 align="center">Project Maya</h1>
 
-<p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1017 (748 B), MiniMax-M3.1-Flash (428 B) and Hy4-Flash (220 B) on your own GPU</b><br>
-private and fast · one NVIDIA GPU or up to 16 · AMD and Windows · chat, pictures, OpenAI- and
-Anthropic-compatible API · several requests at once</p>
-
-<p align="center">
-<a href="https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm53.svg" alt="GLM-5.3 Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-M-Derisked-IQ2_S-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm-m-derisked.svg" alt="GLM-5.3-Flash Maya-M-Derisked downloads"></a>
-<a href="https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/deepseek.svg" alt="DeepSeek-V4.1-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
-</p>
-
 <p align="center">Created and led by <b>Peasant Smith</b> (<a href="https://github.com/mw00">@mw00</a>), co-maintained
 with <b><a href="https://github.com/needmorevram">@needmorevram</a></b></p>
-
-<p align="center"><a href="https://github.com/sponsors/mw00"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-ea4aaa?logo=githubsponsors&logoColor=white&style=for-the-badge" alt="Sponsor on GitHub" height="40"></a>
-<a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
-<sub>Project Maya is free. If it runs well on your PC, sponsoring it pays for the test hardware and the work on it.</sub></p>
 
 Models this size usually need a datacenter. Maya runs five of them on the hardware you already have:
 **GLM-5.3**, **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash-1017**, **MiniMax-M3.1-Flash** and **Hy4-Flash**. Each model has an engine built for it. It
