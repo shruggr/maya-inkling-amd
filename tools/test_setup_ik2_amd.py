@@ -4,9 +4,10 @@ unsloth's UD-Q2_K_XL and the model's DSpark drafter), the names it is asked for 
 the memory it needs (VRAM + RAM, derived as DS4_MEMORY_GB: below it said, as DeepSeek's setup says it), the context
 recommended as DeepSeek's (64K up to 256K by this PC's memory; offered from 32K up to the model's 1M), files already
 there used as they are (the set, the drafter's index, a pack built by hand: no download, no conversion, nothing packed
-or written again), the expert profile it ships (maya-ds4's name), its config (the drafter's index written, --dspark
-none until DeepSeek's speed calibration finds that drafting pays) and the Models page's download list.  No GPU, no
-network: the speed calibration's engine runs are stubbed.
+or written again), the expert profile it ships (maya-ds4's name), its config (the drafter's index with --dspark on,
+--kv q8, --prefill-chunk 2048, 600 MiB kept free, RDNA 4's env, an even layer split on equal GPUs), peasantsmith's
+IQ2_XXS-mix as a second file set, the setup's model list (the two Inkling 2 models) and the Models page's download
+list.  No GPU, no network: the speed calibration's engine runs are stubbed.
 
     python -m unittest tools.test_setup_ik2_amd -v
 """
@@ -114,6 +115,27 @@ class Manifest(unittest.TestCase):
                          f"https://huggingface.co/unsloth/Inkling-2-Small-GGUF/resolve/{m['revision']}/UD-Q2_K_XL/"
                          "Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf")
 
+    def test_peasantsmiths_set_pinned(self):
+        """peasantsmith's IQ2_XXS-mix: its own repo and revision, the files at the repo's top, here in
+        Inkling-2-Small-GGUF/IQ2_XXS-mix; its memory derived as unsloth's (files + RAM margin + drafter)."""
+        import math
+        m = maya.ik2_small_entry(Q.IK2_SMALL_PS)
+        self.assertEqual(sorted(m["files"]), [f"Inkling-2-Small-IQ2_XXS-mix-0000{i}-of-00004.gguf" for i in range(1, 5)])
+        for n in m["files"]:
+            self.assertRegex(m["sha256"][n], r"^[0-9a-f]{64}$")
+        self.assertEqual((m["repo"], m["revision"]), ("peasantsmith/Inkling-2-Small-GGUF",
+                                                      "929dc580eef5d7bbf32c53bcbce1c2280813f3c7"))
+        self.assertAlmostEqual(m["download_gb"], 150.0, delta=0.1)
+        self.assertEqual(m["memory_gb"], math.ceil(sum(m["files"].values()) / 2**30 + maya.IK2_RAM_MARGIN_GIB
+                                                   + 3.47e9 / 2**30))
+        self.assertEqual(maya.file_url(m, "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf"),
+                         f"https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF/resolve/{m['revision']}/"
+                         "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf")
+        self.assertEqual(maya.ik2_small_dir(args(), Path("/m"), {}, Q.IK2_SMALL_PS),
+                         Path("/m") / maya.IK2_GGUF_DIR / "IQ2_XXS-mix")
+        self.assertEqual(maya.ik2_small_dir(args(), Path("/m"), {}), Path("/m") / maya.IK2_GGUF_DIR / "UD-Q2_K_XL")
+        self.assertEqual(maya.ik2_small_quants(), [Q.IK2_SMALL_QUANT, Q.IK2_SMALL_PS])
+
     def test_the_memory_derived(self):
         """IK2_MEMORY_GB (download.json's memory_gb) as its comment derives it, in GiB: the files, the engine's RAM
         margin (maya-ds4's 8 GiB, the engine's ram_margin) and the drafter's measured 3.47 GB, rounded up."""
@@ -185,32 +207,72 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.resolve("inkling-2-small-ud-q2_k_xl"), ("ik2", "ud-q2_k_xl"))
         self.assertEqual(maya.setup_title({"exe": "/x/build-hip/maya-ik2", "backend": "hip",
                                            "installer": {"family": "ik2"}}), "Inkling-2-Small")
+        for name in ("inkling-2-small-iq2_xxs-mix", "Inkling2-Small-IQ2_XXS-mix"):   # (peasantsmith's set)
+            with self.subTest(name=name):
+                a = args(model=name)
+                self.assertIsNone(maya.model_option(a))
+                self.assertEqual((a.model, a.ik2_quant), (maya.IK2_SMALL, Q.IK2_SMALL_PS))
+        a = args(model="inkling-2-small")
+        maya.model_option(a)
+        self.assertEqual(a.ik2_quant, Q.IK2_SMALL_QUANT)                 # (the model's own name: unsloth's, the default)
+        self.assertEqual(Q.config_stem("ik2", Q.IK2_SMALL_PS), "maya-inkling-2-small-iq2_xxs-mix")
+        self.assertFalse(Q.is_ik2_mini({"installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_PS}}))
         a = args(model="inkling-2-mini")                                # (Inkling-2-Mini: the family's other model)
         self.assertIsNone(maya.model_option(a))
         self.assertEqual(a.model, maya.IK2)
         self.assertFalse(maya.ik2_small(a))
 
-    def test_the_pickers_row(self):
-        rows = []
+    def test_the_pickers_rows(self):
+        """This project's model list: Inkling 2 Small (the default, on AMD and NVIDIA alike - on NVIDIA its row and
+        check_pc say it has no setup there) and Inkling-2-Mini's preview; no other model's row."""
+        got = {}
 
         def pick(title, intro, opts, default, yes, *x):
-            rows.extend(opts)
-            return [o[0] for o in opts].index(maya.IK2_SMALL_SHOWN)
+            got.update(rows=list(opts), default=default)
+            return default
+        for backend in ("hip", "cuda"):
+            with self.subTest(backend=backend):
+                a = args(backend=backend)
+                with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]), quiet():
+                    self.assertEqual(maya.choose_family(a, {}), "ik2")
+                self.assertTrue(maya.ik2_small(a))                       # (the first row: Inkling-2-Small's setup)
+                self.assertEqual([r[0] for r in got["rows"]], [maya.IK2_SMALL_SHOWN, f"{maya.IK2_SHOWN} (experimental)"])
+                self.assertEqual(got["default"], 0)
+                about = got["rows"][0][2]
+                for part in ("AMD GPUs", "RDNA 4", "unsloth's UD-Q2_K_XL GGUF (205 GB", "peasantsmith's IQ2_XXS-mix GGUF "
+                             "(150 GB", "NVIDIA: no setup in this project"):
+                    self.assertIn(part, about)
+
+    def test_the_model_before_is_the_default(self):
+        """Inkling-2-Mini's config before: its row the default; another model's (this project lists it no more):
+        Inkling 2 Small's."""
+        mini = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
+        ds4 = {"exe": "/m/build/maya-ds4", "args": ["--pack", "/m/maya-ds4"]}
+        for prev, want in ((mini, 1), (ds4, 0), ({"exe": "/m/build/maya", "args": ["--glm-pack", "/p"]}, 0)):
+            seen = []
+            with patch.object(maya, "choose", lambda t, i, o, d, y, *x: seen.append(d) or d), \
+                    patch.object(maya.S, "gpus", return_value=[]), quiet():
+                self.assertEqual(maya.choose_family(args(), prev), "ik2")
+            self.assertEqual(seen, [want])
+
+    def test_the_files_asked(self):
+        """The model's row picked (no --model naming a set): which files, the set up before the default, else
+        unsloth's; --model's id names the set without asking."""
+        seen = []
+
+        def pick(title, intro, opts, default, yes, *x):
+            seen.append(([o[0] for o in opts], default))
+            return default
+        ps = {"installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_PS}}
+        with patch.object(maya, "choose", pick):
+            self.assertEqual(maya.ik2_small_quant(args(), {}), Q.IK2_SMALL_QUANT)
+            self.assertEqual(maya.ik2_small_quant(args(), ps), Q.IK2_SMALL_PS)
+        self.assertEqual(seen, [(["unsloth UD-Q2_K_XL", "peasantsmith IQ2_XXS-mix"], 0),
+                                (["unsloth UD-Q2_K_XL", "peasantsmith IQ2_XXS-mix"], 1)])
         a = args()
-        with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]), quiet():
-            self.assertEqual(maya.choose_family(a, {}), "ik2")
-        self.assertTrue(maya.ik2_small(a))                               # (its row: Inkling-2-Small's own setup)
-        labels = [r[0] for r in rows]
-        self.assertEqual(labels.index(maya.IK2_SMALL_SHOWN), labels.index("Qwen-3.8-Flash-Next") + 1)   # (before Hy4-flash's)
-        self.assertIn(f"{maya.IK2_SHOWN} (experimental)", labels)        # (Inkling-2-Mini's row, the last)
-        about = rows[labels.index(maya.IK2_SMALL_SHOWN)][2]
-        self.assertIn("AMD", about)
-        self.assertIn("maya-ik2", about)                                # (NVIDIA: said where it runs instead)
-        rows.clear()                                                    # (on NVIDIA: not offered)
-        with patch.object(maya, "choose", lambda t, i, opts, d, y, *x: rows.extend(opts) or d), \
-                patch.object(maya.S, "gpus", return_value=[]), quiet():
-            maya.choose_family(args(backend="cuda"), {})
-        self.assertNotIn(maya.IK2_SMALL, [r[0] for r in rows])
+        a.ik2_quant = Q.IK2_SMALL_PS
+        with patch.object(maya, "choose", side_effect=AssertionError("asked")):
+            self.assertEqual(maya.ik2_small_quant(a, {}), Q.IK2_SMALL_PS)
 
 
 class NotOnNvidia(unittest.TestCase):
@@ -224,7 +286,7 @@ class NotOnNvidia(unittest.TestCase):
             self.assertIn("AMD GPUs", out.getvalue())
             self.assertIn("docs/INKLING2.md", out.getvalue())
             if backend == "cuda":
-                self.assertIn("on NVIDIA it has no setup yet", out.getvalue())
+                self.assertIn("this project has no setup for Inkling 2 Small on NVIDIA GPUs", out.getvalue())
 
     def test_amd_goes_on(self):
         with patch.object(maya, "check_hip_pc", return_value={"backend": "hip"}) as hip, quiet():
@@ -237,8 +299,10 @@ class Context(unittest.TestCase):
         self.assertEqual(maya.IK2_SMALL_CONTEXTS, maya.DS4_CONTEXTS)          # (DeepSeek's: from 32K)
         self.assertEqual(maya.IK2_SMALL_CONTEXTS[-1], 1048576)                # (inkling2.txt's context_length)
         self.assertEqual(maya.IK2_KV_BYTES, 32768)                      # (8 global layers x K, V x 8 heads x 128 x F16)
-        self.assertAlmostEqual(maya.ik2_small_kv_gb(262144, 0), 8.0 + 262144 * 1560 / 2**30)   # (one GPU at least)
-        self.assertAlmostEqual(maya.ik2_small_kv_gb(262144, 4, True), 262144 * (32768 + 4 * 1560 + 6400) / 2**30)
+        self.assertEqual(maya.IK2_KV_Q8_BYTES, 16896)                   # (--kv q8: 128 int8 + an F32 scale a head row)
+        self.assertAlmostEqual(maya.ik2_small_kv_gb(262144, 0, kv="f16"), 8.0 + 262144 * 1560 / 2**30)   # (one GPU at least)
+        self.assertAlmostEqual(maya.ik2_small_kv_gb(262144, 0), 4.125 + 262144 * 1560 / 2**30)   # (q8, the setup's)
+        self.assertAlmostEqual(maya.ik2_small_kv_gb(262144, 4, True, "f16"), 262144 * (32768 + 4 * 1560 + 6400) / 2**30)
 
     def test_the_bytes_from_the_engines_allocations(self):
         """A position's VRAM as the engine allocates it - the Models page's figures (serve/models.py), the setup's
@@ -249,7 +313,10 @@ class Context(unittest.TestCase):
         model = (src / "ik2_hip_model.cu").read_text(encoding="utf-8")
         kern = (src / "ik2_hip_kernels.cu").read_text(encoding="utf-8")
         self.assertIn("? (size_t) (g.n_swa + o.rewind + Tc) : (size_t) o.max_ctx;", model)   # (a global layer: max_ctx)
-        self.assertIn("cache_rows(il) * kvd * 2 * 2", model)            # (K and V, F16)
+        self.assertIn("return kv8(il) ? k::kv8_row_bytes(g.n_head_kv, g.head_dim) : (size_t) g.n_head_kv * g.head_dim * 2;",
+                      model)                                            # (K's or V's row: q8, else F16)
+        self.assertIn("return (size_t) Hkv * D + 4 * (size_t) Hkv; }",
+                      (src / "ik2_hip_kernels.cuh").read_text(encoding="utf-8"))
         self.assertIn("k::attention_split_floats(g.n_head, g.head_dim, (int64_t) max_keys)", model)
         self.assertIn("(nk + 15) / 16);\n    return (size_t) H * (size_t) tiles * (size_t) (D + 2);", kern)
         self.assertEqual(models.IK2_ATTN_BYTES, 1560)
@@ -463,10 +530,13 @@ class Config(unittest.TestCase):
     def test_fresh(self):
         cfg = self.write()
         self.assertEqual(Path(cfg["exe"]), maya.IK2_EXE)
-        # (as DeepSeek's setup writes it on AMD: --dspark none until the speed calibration finds that drafting pays)
+        # (the measured defaults: the 8-bit cache, 2048-token chunks, the drafter on, 600 MiB kept free)
         self.assertEqual(cfg["args"], ["--pack", str(self.lay.d / maya.IK2_PACK), "--max-context", "262144",
-                                       "--dspark-index", str(self.lay.mtp / maya.IK2_DSPARK), "--dspark", "none",
-                                       "--reserve-mib", str(maya.hip_reserve_mib(AMD))])
+                                       "--dspark-index", str(self.lay.mtp / maya.IK2_DSPARK), "--kv", "q8",
+                                       "--prefill-chunk", "2048", "--dspark", "on", "--reserve-mib", "600"])
+        self.assertEqual(cfg["env"], {"IK2_HIP_ATTN_FLASH": "1", "IK2_HIP_FLASH_TS": "512", "DS4_IQ_TC_RM": "2",
+                                      "IK2_HIP_ATTN_MMA": "1"})         # (four RDNA 4 GPUs)
+        self.assertEqual(cfg["layer_split"], "12,24,36")                 # (four equal GPUs, 48 layers)
         self.assertEqual(cfg["gpu"], [0, 1, 2, 3])
         self.assertEqual(cfg["backend"], "hip")
         self.assertEqual(cfg["tokenizer"], str(self.lay.d / maya.IK2_PACK / "tokenizer"))
@@ -480,14 +550,51 @@ class Config(unittest.TestCase):
         self.assertEqual(Q.config_label(cfg), "Inkling 2 Small · unsloth UD-Q2_K_XL")
         from serve import models
         self.assertEqual(models.choices(cfg)["draft"], ["dspark", "none"])
-        self.assertEqual(models.settings_of(cfg)["draft"], "none")
+        self.assertEqual(models.settings_of(cfg)["draft"], "dspark")
         self.assertTrue((self.root / "run-maya-inkling-2-small-hip.sh").is_file())
-        # (DeepSeek's speed calibration takes it: the drafter is there, nothing measured yet)
         self.assertTrue(maya.CDS.has_drafter(cfg))
-        self.assertTrue(maya.needs_speed_calibration(cfg))
-        on = maya.CDS.with_dspark(cfg, "on")
-        self.assertEqual(maya.flag_value(on["args"], "--dspark"), "on")
-        self.assertEqual(models.settings_of(on)["draft"], "dspark")
+        off = maya.CDS.with_dspark(cfg, "none")                          # (the Models page's switch)
+        self.assertEqual(maya.flag_value(off["args"], "--dspark"), "none")
+        self.assertEqual(models.settings_of(off)["draft"], "none")
+
+    def test_peasantsmiths_its_own_config(self):
+        with quiet():
+            path = maya.write_config_ik2_small(args(), PC, {}, self.lay.d / maya.IK2_PACK, 131072, self.lay.models,
+                                               self.lay.d, None, Q.IK2_SMALL_PS)
+        self.assertEqual(path, self.root / "maya-inkling-2-small-iq2_xxs-mix-hip.json")
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((cfg["installer"]["ik2_quant"], cfg["installer"]["quant"]),
+                         (Q.IK2_SMALL_PS, "peasantsmith IQ2_XXS-mix"))
+        self.assertEqual(Q.config_label(cfg), "Inkling 2 Small · peasantsmith IQ2_XXS-mix")
+        self.assertEqual(maya.setup_title(cfg), maya.IK2_SMALL)
+        self.assertFalse((self.root / "maya-inkling-2-small-hip.json").exists())   # (unsloth's config: its own)
+
+    def test_rdna3_and_mixed_cards(self):
+        """Not every GPU RDNA 4: the gfx12 kernels' env left out, also where a setup before wrote it; the user's own
+        env kept.  GPUs of different sizes: the engine's own split."""
+        old = {"args": [], "env": {"A": "1", "IK2_HIP_ATTN_FLASH": "1", "IK2_HIP_ATTN_MMA": "1"}}
+        (self.root / "maya-inkling-2-small-hip.json").write_text(json.dumps(old), encoding="utf-8")
+        rdna3 = [dict(g, arch="gfx1100", vram_gb=24.0) for g in AMD[:2]] + [dict(AMD[2], vram_gb=32.0)]
+        with patch.dict(PC, gpus=rdna3, archs=["gfx1100", "gfx1201"]):
+            cfg = self.write()
+        self.assertEqual(cfg["env"], {"A": "1"})
+        self.assertNotIn("layer_split", cfg)
+
+    def test_the_layer_split(self):
+        pack = self.lay.d / maya.IK2_PACK
+        two, three = AMD[:2], AMD[:3]
+        self.assertEqual(maya.ik2_small_even_split(AMD, pack), "12,24,36")
+        self.assertEqual(maya.ik2_small_even_split(three, pack), "16,32")
+        self.assertEqual(maya.ik2_small_even_split(two, pack), "24")
+        self.assertIsNone(maya.ik2_small_even_split(AMD[:1], pack))
+        self.assertIsNone(maya.ik2_small_even_split([dict(AMD[0], vram_gb=24.0)] + AMD[1:], pack))
+        self.assertIsNone(maya.ik2_small_even_split(AMD, Path("/nonexistent")))
+        self.assertIsNone(maya.ik2_small_even_split(AMD * 2 + AMD[:1], pack))   # (9 GPUs: 48 layers do not divide)
+        old = {"args": [], "layer_split": "13,26,39"}                   # (set by hand: kept)
+        (self.root / "maya-inkling-2-small-hip.json").write_text(json.dumps(old), encoding="utf-8")
+        self.assertEqual(self.write()["layer_split"], "13,26,39")
+        with patch.dict(PC, gpus=two):                                  # (for other GPUs than now: worked out again)
+            self.assertEqual(self.write()["layer_split"], "24")
 
     def test_no_drafter(self):
         none = self.write(index=False)
@@ -499,15 +606,18 @@ class Config(unittest.TestCase):
     def test_again_keeps_what_it_does_not_ask(self):
         old = {"exe": "/x/maya-ik2", "args": ["--pack", "/old", "--max-context", "32768", "--reserve-mib", "900",
                                                    "--cpu-threads", "16", "--expert-profile", "/p.prof",
-                                                   "--dspark-cum", "0.4", "--mmap-experts", "on"],
+                                                   "--dspark-cum", "0.4", "--mmap-experts", "on", "--kv", "f16",
+                                                   "--prefill-chunk", "512", "--dspark", "none"],
                "host": "0.0.0.0", "api_key": "k", "env": {"A": "1"}, "port": 9000, "reasoning_effort": "high"}
         (self.root / "maya-inkling-2-small-hip.json").write_text(json.dumps(old), encoding="utf-8")
         cfg = self.write(args(env=["B=2"]))
         for f, v in (("--reserve-mib", "900"), ("--cpu-threads", "16"), ("--expert-profile", "/p.prof"),
                      ("--dspark-cum", "0.4"), ("--mmap-experts", "on"), ("--max-context", "262144"),
-                     ("--pack", str(self.lay.d / maya.IK2_PACK))):
+                     ("--pack", str(self.lay.d / maya.IK2_PACK)), ("--kv", "f16"), ("--prefill-chunk", "512"),
+                     ("--dspark", "none")):
             self.assertEqual(maya.flag_value(cfg["args"], f), v)
-        self.assertEqual((cfg["host"], cfg["api_key"], cfg["env"]), ("0.0.0.0", "k", {"A": "1", "B": "2"}))
+        self.assertEqual((cfg["host"], cfg["api_key"], cfg["env"]),
+                         ("0.0.0.0", "k", {"A": "1", "B": "2", **maya.IK2_SMALL_RDNA4_ENV}))
         self.assertEqual(cfg["reasoning_effort"], Q.MODEL_DEFAULTS["ik2"][1])   # (the model's own, every setup)
 
     def test_mmap_experts_as_deepseeks(self):
@@ -526,15 +636,11 @@ class Config(unittest.TestCase):
         self.assertIn("ik2", maya.PARALLEL_FAMILIES)
 
     def test_the_vram_kept_free(self):
-        """--reserve-mib (maya-ds4's flag): what DeepSeek's setup writes on AMD - --vram-reserve-mib, else
-        hip_reserve_mib."""
+        """--reserve-mib (maya-ds4's flag): --vram-reserve-mib, else the engine's own 600 MiB (what it was measured
+        with; not hip_reserve_mib's desktop figure); a setup again keeps it."""
+        self.assertEqual(maya.flag_value(self.write()["args"], "--reserve-mib"), "600")
         self.assertEqual(maya.flag_value(self.write(args(vram_reserve_mib=900))["args"], "--reserve-mib"), "900")
         self.assertEqual(maya.flag_value(self.write()["args"], "--reserve-mib"), "900")   # (a setup again keeps it)
-        (self.root / "maya-inkling-2-small-hip.json").unlink()
-        apu = [dict(AMD[0], unified_memory=True)]
-        with patch.object(maya, "hip_unified_memory", lambda g: bool(g.get("unified_memory"))), \
-                patch.dict(PC, gpus=apu):
-            self.assertEqual(maya.flag_value(self.write()["args"], "--reserve-mib"), str(maya.hip_reserve_mib(apu)))
 
 
 class SetUp(unittest.TestCase):
@@ -596,9 +702,9 @@ class SetUp(unittest.TestCase):
         self.assertIn("read in place from the model's files", out)
         self.assertEqual(self.built, ["maya-ik2"])
 
-    def test_drafting_as_deepseeks(self):
-        """--drafting on / off: written, the calibration skipped (installer.speed_calibration records the choice);
-        measure (--yes's default): DeepSeek's speed calibration on the config, which starts with --dspark none."""
+    def test_drafting(self):
+        """--drafting on / off, and no --drafting (on: measured on RDNA 4): written, the calibration skipped
+        (installer.speed_calibration records the choice); measure: DeepSeek's speed calibration on the config."""
         lay = Layout(Path(self.t.name), pack=True)
         for how, want in (("on", "on"), ("off", "none")):
             with self.subTest(drafting=how):
@@ -610,8 +716,14 @@ class SetUp(unittest.TestCase):
                 self.assertEqual(self.calibrated, [])
         (self.root / "maya-inkling-2-small-hip.json").unlink()
         path, out = self.run_setup(lay, args(model=maya.IK2_SMALL, models_dir=str(lay.models)))
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((maya.flag_value(cfg["args"], "--dspark"), cfg["installer"]["speed_calibration"]["skipped"]),
+                         ("on", "chosen"))
+        self.assertEqual(self.calibrated, [])
+        (self.root / "maya-inkling-2-small-hip.json").unlink()
+        path, out = self.run_setup(lay, args(model=maya.IK2_SMALL, models_dir=str(lay.models), drafting="measure"))
         self.assertEqual(len(self.calibrated), 1)
-        self.assertEqual(maya.flag_value(self.calibrated[0]["args"], "--dspark"), "none")
+        self.assertEqual(maya.flag_value(self.calibrated[0]["args"], "--dspark"), "on")
 
     def test_nothing_downloaded(self):
         lay = Layout(Path(self.t.name), files=False)
@@ -642,13 +754,28 @@ class ModelsPage(unittest.TestCase):
         from serve import model_pull as P
         hip = [x for x in P.catalog(Path("/nonexistent"), {}, {"backend": "hip"}, [], {}) if x["family"] == "ik2"]
         self.assertEqual([(x["id"], x["name"], x["by"]) for x in hip],
-                         [("inkling-2-small", "Inkling 2 Small · unsloth UD-Q2_K_XL", "unsloth")])
+                         [("inkling-2-small", "Inkling 2 Small · unsloth UD-Q2_K_XL", "unsloth"),
+                          ("inkling-2-small-iq2_xxs-mix", "Inkling 2 Small · peasantsmith IQ2_XXS-mix", "peasantsmith")])
         self.assertEqual([x for x in P.catalog(Path("/nonexistent"), {}, {"backend": "cuda"}, [86], {})
                           if x["id"] == "inkling-2-small"], [])              # (on NVIDIA: Inkling-2-Mini's alone)
         cmd = P.setup_command("inkling-2-small", {"backend": "hip", "installer": {"models_dir": "/m"}})
         self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "inkling-2-small"])
         self.assertEqual(cmd[cmd.index("--backend") + 1], "hip")
         self.assertGreater(P._other_sizes().get("inkling-2-small", 0), 205)   # (the set and the drafter)
+        self.assertAlmostEqual(P._other_sizes().get("inkling-2-small-iq2_xxs-mix", 0), 153.4, delta=0.1)
+        cmd = P.setup_command("inkling-2-small-iq2_xxs-mix", {"backend": "hip"})
+        self.assertEqual(cmd[cmd.index("--model") + 1], "inkling-2-small-iq2_xxs-mix")
+
+    def test_only_inkling_2_listed(self):
+        """This project's download list: the two Inkling 2 models' files only (AMD: Inkling 2 Small's two sets;
+        NVIDIA: Inkling-2-Mini's preview) - the other models' entries stay in the tables, unlisted."""
+        from serve import model_pull as P
+        hip = P.catalog(Path("/nonexistent"), {}, {"backend": "hip"}, [], {})
+        cuda = P.catalog(Path("/nonexistent"), {}, {"backend": "cuda"}, [86], {})
+        self.assertEqual({x["family"] for x in hip + cuda}, {"ik2"})
+        self.assertEqual([x["id"] for x in cuda], [Q.IK2_IDS[0]])
+        with patch.object(P, "LISTED_FAMILIES", None):                  # (None: every family, as upstream lists them)
+            self.assertIn("glm", {x["family"] for x in P.catalog(Path("/nonexistent"), {}, {"backend": "hip"}, [], {})})
 
 
 if __name__ == "__main__":

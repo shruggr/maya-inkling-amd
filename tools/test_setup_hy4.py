@@ -386,6 +386,7 @@ class Picker(unittest.TestCase):
             got["family"] = maya.choose_family(a, prev or {})
         return got
 
+    @unittest.skip("maya-inkling-amd lists the two Inkling 2 models only (choose_family: tools/test_setup_ik2_amd.py Names)")
     def test_not_listed_until_published(self):
         got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
@@ -393,6 +394,7 @@ class Picker(unittest.TestCase):
         #  Inkling-2-Mini's preview the last row)
         self.assertEqual(got["family"], "glm")
 
+    @unittest.skip("maya-inkling-amd lists the two Inkling 2 models only (choose_family: tools/test_setup_ik2_amd.py Names)")
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
         self.assertEqual(got["rows"][-2:], ["Hy4-Flash", "Inkling 2 Mini (experimental)"])
@@ -410,6 +412,7 @@ class Picker(unittest.TestCase):
             with patch.object(maya, "WIN", win):
                 self.assertIn("Hy4-Flash", self.rows(args(model=None, backend="hip"), man=manifest())["rows"])
 
+    @unittest.skip("maya-inkling-amd lists the two Inkling 2 models only (choose_family: tools/test_setup_ik2_amd.py Names)")
     def test_the_setup_before(self):
         prev = {"exe": "/b/maya-hy4", "args": ["--pack", "/p"], "installer": {"family": "hy4"}}
         got = self.rows(prev=prev)                                    # (set up from a folder before the upload)
@@ -2214,6 +2217,7 @@ class Names(unittest.TestCase):
         b = type("A", (), {"model": maya.HY4})()
         self.assertEqual(maya.choose_family(b, {}), "hy4")
 
+    @unittest.skip("maya-inkling-amd lists the two Inkling 2 models only (choose_family: tools/test_setup_ik2_amd.py Names)")
     def test_the_setups_picker(self):
         """The model picker: Hy4-flash's row before Inkling-2-Mini's (the last), one row a family (the picker's keys
         and its rows line up)."""

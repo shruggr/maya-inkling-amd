@@ -24,6 +24,14 @@ from serve.server import Service  # noqa: E402
 from serve.test_models import Served, glm_quant  # noqa: E402
 
 
+def setUpModule():
+    # (upstream's catalog tests: every family listed, as upstream lists them - maya-inkling-amd lists only Inkling 2's,
+    #  tools/test_setup_ik2_amd.py ModelsPage)
+    every = mock.patch.object(model_pull, "LISTED_FAMILIES", None)
+    every.start()
+    unittest.addModuleCleanup(every.stop)
+
+
 class Pure(unittest.TestCase):
     def test_keep_alive(self):
         k = model_api.parse_keep_alive

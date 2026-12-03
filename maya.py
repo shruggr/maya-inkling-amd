@@ -929,6 +929,24 @@ IK2_DSPARK_GB = SM.IK2_DSPARK_GB                    # (measured: serve/models.py
 # (maya-ds4's name), copied from here where the pack has none - the engine reads it by itself and writes back to it
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2.bin"
 IK2_SMALL_KEY = "ik2-small"                        # (the setup's model row for it, beside Inkling-2-Mini's "ik2")
+IK2_SMALL_QUANTS = Q.IK2_SMALL_QUANTS              # (its file sets: unsloth's UD-Q2_K_XL, the default; peasantsmith's)
+# the engine settings its setup writes (docs/INKLING2_AMD.md, "Setting it up"; measured on 4x Radeon AI PRO R9700, RDNA 4):
+# the global layers' K / V as int8 rows with a scale (--kv q8: half the cache's bytes, more experts in VRAM, a faster
+# decode deep in a context), 2048-token prompt chunks (long prompts read faster; the engine cuts a prompt's chunks by
+# its new tokens, so short additions keep their speed), the DSpark drafter on (it drafts prose and code well here),
+# and 600 MiB of VRAM kept free on each GPU (what it was measured with: no display on the cards - a card that also
+# drives a display wants more, --vram-reserve-mib; not hip_reserve_mib's 3072, which is meant for a desktop)
+IK2_SMALL_KV = "q8"
+IK2_SMALL_PREFILL_CHUNK = 2048
+IK2_SMALL_RESERVE_MIB = 600
+# the global layers' cache a context position with --kv q8: 8 layers x K and V x 8 kv heads x (128 int8 + an F32
+# scale) - serve/models.py's IK2_KV_BYTES is the F16 cache's
+IK2_KV_Q8_BYTES = 8 * 2 * 8 * (128 + 4)
+# on RDNA 4 (every GPU gfx12) the env its setup writes: the prompt's attention as one flash kernel (TS 512), the
+# global layers' decode attention on the matrix cores, and ds4_iq's register-tiled expert kernels - the attention
+# kernels use gfx12's own WMMA instructions; on RDNA 3 the setup leaves them off (not run there yet)
+IK2_SMALL_RDNA4_ENV = {"IK2_HIP_ATTN_FLASH": "1", "IK2_HIP_FLASH_TS": "512", "DS4_IQ_TC_RM": "2",
+                       "IK2_HIP_ATTN_MMA": "1"}
 
 
 def ik2_small(a) -> bool:
@@ -1758,11 +1776,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if family == "ik2" and ik2_small(a) and (a.backend != "hip" or WIN):
         # (Inkling-2-Small's setup is maya-ik2's AMD build's - built and run on Linux; on NVIDIA it has no setup yet:
         #  said, not built)
-        fail(f"Maya's setup runs {IK2_SMALL_SHOWN} on AMD GPUs under Linux only (maya-ik2's AMD build, "
+        fail(f"this project sets {IK2_SMALL_SHOWN} up on AMD GPUs under Linux only (maya-ik2's AMD build, "
              "--backend hip)" if a.backend == "hip" or a.backend == "metal" else
-             f"Maya's setup runs {IK2_SMALL_SHOWN} on AMD GPUs only so far (maya-ik2's AMD build, --backend hip): "
-             "on NVIDIA it has no setup yet",
-             "NVIDIA: build maya-ik2 and write its config by hand - docs/INKLING2.md says how; AMD under Linux: "
+             f"this project has no setup for {IK2_SMALL_SHOWN} on NVIDIA GPUs: it sets it up on AMD GPUs under "
+             "Linux only (maya-ik2's AMD build, --backend hip), and it has not been tested on NVIDIA",
+             "NVIDIA: maya-ik2's CUDA build with a config written by hand - docs/INKLING2.md; AMD under Linux: "
              f"{ME} --setup --backend hip --model {Q.IK2_SMALL_IDS[0]}")
     if a.backend == "hip":
         return check_hip_pc(a, text_only=not (mm3 or hy4))
@@ -2109,8 +2127,8 @@ def g53_offered() -> list:
 
 
 def choose_family(a, prev: dict) -> str:
-    """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft), else asked - the model set up before
-    is the default."""
+    """The model's family: what the options say (--model, --gguf-dir, --draft), else asked among the two Inkling 2
+    models - the model set up before is the default when it is one of them, else Inkling 2 Small."""
     if a.model:
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
             "hy4" if a.model == HY4 else "ik2" if a.model in (IK2, IK2_SMALL) else "glm"
@@ -2129,79 +2147,26 @@ def choose_family(a, prev: dict) -> str:
     except Exception:  # noqa: BLE001 - no NVIDIA tools: no figure for this PC
         have = None
     here = f" (this PC: {have:.0f} GB)" if have else ""
-    rows = [("GLM-5.3-Flash", None,
-             "Z.ai's GLM-5.3-Flash in Project Maya's GGUF quants (GLM-5.3-Flash-Maya-S to -Maya-L, 95-156 GB) or "
-             "turboderp's EXL3 quants: from one GPU up, the experts that do not fit in VRAM from RAM and the SSD; "
-             "NVIDIA and AMD; pictures with its vision encoder."),
-            (G53.LABEL, None,
-             f"Z.ai's full {G53.SHOWN} (744B) on the engine GLM-5.3-Flash runs on"
-             + (": " + ", ".join(f"{Q.glm53_quant(q)} ({G53_MODELS[q]['download_gb']:.0f} GB)" for q in g53_offered())
-                if g53_offered() else "") +
-             "; or its GGUF files you already have (--gguf-dir); NVIDIA and AMD, the experts that do not fit in VRAM "
-             "from RAM and the SSD; text only."),
-            (DS4, None,
-             "DeepSeek's DeepSeek-V4.1-Flash-1017 (748B) on its own engine: unsloth's GGUF (UD-Q8_K_XL, 508 GB; "
-             "NVIDIA from V100 on or AMD, Linux or Windows), orcarouter's abliterated one (Mix-128G or "
-             "Mix-256G, its refusals removed), turboderp's EXL3 quant at 2.25 bits or LibertAIDAI's at 2.9 or "
-             "3.5 bits with DeepSeek's two Engram tables (362 / 414 / 461 GB; NVIDIA V100 or newer, DSpark drafting, "
-             "pictures from RTX 30 / A100 on); "
-             f"fast with about {DS4_MEMORY_GB} GB of VRAM and RAM together{here}, with less the experts that do not "
-             "fit are read from the SSD; tensor parallel across pairs of equal GPUs, a 256K context."),
-            (MM3, None,
-             "MiniMax's MiniMax-M3.1-Flash (428B, 23B active per token) on its own engine: Mia-AiLab's EXL3 quant at "
-             f"3.5 bits (197 GB); NVIDIA {mm3_gpus()}{' on Linux and Windows (Windows: new)' if MM3_ALL_PLATFORMS else ' on Linux'}; about "
-             f"{MM3_MEMORY_GB} GB of VRAM and RAM together{here}; the layers split across the GPUs, the experts that "
-             "do not fit computed on the CPU; tool calls, MiniMax's thinking levels, pictures, DSpark drafting and "
-             "up to a 1M context" + ("; or Maya's own GGUF quants (MiniMax-M3.1-Flash-Maya-XS ~93 GB, -Maya-S ~122 "
-                                     "GB: NVIDIA from V100 on and AMD)"
-                                     if any(map(mm3_gguf_published, ("gguf-xs", "gguf-s"))) else "") + "."),
-            ("Qwen-3.8-Flash-Next", None,
-             "Qwen-3.8-Flash-Next: 180B, 10 of 512 experts a token; Blackfrost-AI's cybersecurity fine-tune of Qwen3.8-Flash-Next "
-             "in peasantsmith's GGUF, on Maya's own Qwen path; NVIDIA from V100 on or AMD, Linux or Windows; all its "
-             f"experts in about {qwen_entry()['memory_gb']:.0f} GB of VRAM and RAM together{here}, with less the others "
-             "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only. "
-             f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB).")]
-    keys = ("glm", "glm53") + FAMILIES[1:]             # (the rows: GLM-5.3 (744B) is its own row of the "glm" family)
+    # This project (maya-inkling-amd) lists the two Inkling 2 models only: Inkling 2 Small on AMD (maya-ik2's HIP
+    # build) first, then Inkling-2-Mini's preview.  The other models' setups are still here (--model names them, and
+    # their configs start as before), not listed: upstream Project Maya serves them.  Inkling 2 Small on NVIDIA has no
+    # setup here - its row says so, and check_pc stops there with one line
+    sets = " or ".join(f"{who}'s {what} GGUF ({m['download_gb']:.0f} GB, about {m['memory_gb']:.0f} GB of VRAM and "
+                       "RAM together)" for who, what, m in
+                       ((Q.OTHERS[("ik2", k)].split(" ", 1) + [ik2_small_entry(k)]) for k in ik2_small_quants()))
+    rows = [(IK2_SMALL_SHOWN, None,
+             f"Thinking Machines' Inkling 2 Small (594B, 384 experts, 8 a token) on two to four AMD GPUs (RDNA 4; "
+             f"RDNA 3 untested), Linux: {sets}{here}, with the model's own DSpark "
+             "drafter; the layers split across the GPUs, the experts VRAM does not hold in RAM; tool calls, "
+             "thinking, several conversations at once, up to a 1M context; text only for now (pictures are planned). NVIDIA: no setup in this "
+             "project."),
+            (f"{IK2_SHOWN} (experimental)", None, ik2_about())]
+    keys = (IK2_SMALL_KEY, "ik2")
     if default == "ik2" and SM.ik2_amd(prev):          # (Inkling-2-Small's config: its own row, not Inkling-2-Mini's)
         default = IK2_SMALL_KEY
-    if getattr(a, "backend", None) == "hip" or default == IK2_SMALL_KEY:
-        # Inkling-2-Small: on AMD (maya-ik2's HIP build), before Hy4-flash's row; on NVIDIA it has no setup - not
-        # offered (--model inkling-2-small says so there)
-        rows.append((IK2_SMALL_SHOWN, None,
-                     f"Thinking Machines' Inkling 2 Small (384 experts, 8 a token) on its engine maya-ik2, for AMD: "
-                     f"unsloth's UD-Q2_K_XL GGUF ({ik2_small_entry()['download_gb']:.0f} GB) with the model's own "
-                     f"DSpark drafter; AMD GPUs on Linux, about {IK2_SMALL_MEMORY_GB} GB of VRAM and RAM together"
-                     f"{here} (the experts VRAM does not hold in RAM); the layers split across the GPUs, tool calls, "
-                     "thinking, several answers at once, up to a 1M context; text only. On NVIDIA it has no setup yet "
-                     "(docs/INKLING2.md)."))
-        keys = keys[:keys.index("hy4")] + (IK2_SMALL_KEY,) + keys[keys.index("hy4"):]
-    # Hy4-Flash, the last row: Maya's own sizes that are uploaded (hy4_published), then Tencent's own Q4_K_M;
-    # --model / --hy4-quant name it either way (AMD under Windows: experimental - check_pc says so)
-    hy4s = [k for k in HY4_QUANTS if hy4_published(k)]
-    q4 = hy4_entry() if hy4_published(HY4_Q4) else None
-    if default == "hy4" or hy4s or q4:
-        rows.append((HY4, None,
-                     "Tencent's Hy4-flash (220B with its n-gram tables; 512 experts, 16 a token) on its own engine"
-                     + (", in Maya's own GGUF quants: " +
-                        ", ".join(f"{HY4_QUANTS[k]} ({hy4_entry(k)['download_gb']:.0f} GB)" for k in hy4s)
-                        if hy4s else "") +
-                     "; NVIDIA from V100 on, Linux or Windows, or AMD on Linux (Strix Halo / Gorgon Halo, Radeon "
-                     "cards) - under Windows experimental; what is not a routed expert in VRAM, the experts that do "
-                     "not fit computed on the CPU, the n-gram table read from the SSD; tool calls, thinking High or "
-                     "Off; pictures (its vision tower, where the VRAM has room for one beside the model)." +
-                     (f" Or Tencent's own Q4_K_M (AngelSlim; {q4['download_gb']:.0f} GB, about {q4['memory_gb']:.0f} GB "
-                      f"of VRAM and RAM together{here}): with MTP drafting, tensor parallel across equal GPUs (the "
-                      "fastest one holds the head and the drafts), up to a 256K context - run on NVIDIA RTX 30 / A100 "
-                      "and newer, Linux." if q4 else "")))
-    else:
-        keys = tuple(k for k in keys if k != "hy4")
-    # Inkling-2-Mini, after it: an experimental preview (PR #1095) - NVIDIA, Linux, one GPU of 24 GB or more
-    rows.append((f"{IK2_SHOWN} (experimental)", None, ik2_about()))
-    was53 = default == "glm" and bool(prev) and G53.config_is_glm_dsa(prev)
-    pick = keys[choose("Model?", ["Which model to set up:"], rows, keys.index("glm53" if was53 else default), a.yes)]
-    if pick in ("glm", "glm53"):
-        a.glm_part = "glm53" if pick == "glm53" else "flash"   # (choose_model lists that model's files only)
-        return "glm"
+    if default not in keys:                            # (nothing set up yet, or another model's config)
+        default = IK2_SMALL_KEY
+    pick = keys[choose("Model?", ["Which model to set up:"], rows, keys.index(default), a.yes)]
     if pick == IK2_SMALL_KEY:                          # (Inkling-2-Small on AMD: the "ik2" family, its own setup)
         a.model = IK2_SMALL
         return "ik2"
@@ -10703,14 +10668,19 @@ def set_up_hy4(a, prev: dict) -> Path | None:
 
 # ------------------------------------------------------------------------------------------------ Inkling 2 Small (AMD)
 def ik2_small_entry(quant: str = IK2_SMALL_QUANT) -> dict:
-    """unsloth's GGUF set of Inkling 2 Small as offer_download's form (tools/ik2/download-small.json): every shard, its
-    size and sha256, at the pinned revision; "memory_gb" the VRAM + RAM that hold it."""
+    """A GGUF set of Inkling 2 Small as offer_download's form (tools/ik2/download-small.json's "quants": unsloth's
+    UD-Q2_K_XL, or peasantsmith's IQ2_XXS-mix from its own repo): every shard, its size and sha256, at the pinned
+    revision; "local" its folder here under Inkling-2-Small-GGUF; "memory_gb" the VRAM + RAM that hold it."""
     man = read_json(IK2_SMALL_MANIFEST)
     q = (man.get("quants") or {}).get(quant) or {}
-    if not q.get("files") or not man.get("revision"):
+    repo, revision = q.get("repo") or man.get("repo"), q.get("revision") or man.get("revision")
+    if not q.get("files") or not repo or not revision:
         fail(f"{IK2_SMALL_MANIFEST} is missing or damaged", "restore it (git checkout tools/ik2/download-small.json)")
-    return {"about": f"{IK2_SMALL} in unsloth's {quant.upper()} GGUF (Thinking Machines' Apache 2.0 weights)",
-            "format": "ik2-gguf", "repo": man["repo"], "revision": man["revision"], "folder": q["folder"],
+    who = repo.split("/")[0]
+    return {"about": f"{IK2_SMALL} in {who}'s {Q.OTHERS.get(('ik2', quant), quant).split(' ', 1)[-1]} GGUF "
+                     "(Thinking Machines' Apache 2.0 weights)",
+            "format": "ik2-gguf", "repo": repo, "revision": revision, "folder": q.get("folder", ""),
+            "local": q.get("local_folder") or q.get("folder") or quant,
             "files": {k: v[0] for k, v in q["files"].items()}, "sha256": {k: v[1] for k, v in q["files"].items()},
             "download_gb": sum(v[0] for v in q["files"].values()) / 1e9,
             "memory_gb": float(q.get("memory_gb") or IK2_SMALL_MEMORY_GB)}
@@ -10729,20 +10699,22 @@ def ik2_small_drafter_entry() -> dict:
             "download_gb": sum(v[0] for v in dr["files"].values()) / 1e9}
 
 
-def ik2_small_memory_gb() -> float:
-    """VRAM + RAM that hold Inkling 2 Small, the context aside (download-small.json's "memory_gb": IK2_SMALL_MEMORY_GB, the drafter
-    counted - as ds4_memory_gb's)."""
-    return ik2_small_entry()["memory_gb"]
+def ik2_small_memory_gb(quant: str = IK2_SMALL_QUANT) -> float:
+    """VRAM + RAM that hold Inkling 2 Small in this file set, the context aside (download-small.json's "memory_gb":
+    IK2_SMALL_MEMORY_GB for unsloth's, the drafter counted - as ds4_memory_gb's)."""
+    return ik2_small_entry(quant)["memory_gb"]
 
 
-def ik2_small_kv_gb(ctx: int, gpus: int = 1, drafting: bool = False) -> float:
+def ik2_small_kv_gb(ctx: int, gpus: int = 1, drafting: bool = False, kv: str = IK2_SMALL_KV) -> float:
     """What a context of `ctx` tokens costs in VRAM, GB on all the GPUs together: the global layers' caches (each GPU
-    holds its layers'), the attention's scratch on each of the `gpus` GPUs, and the drafter's own when it drafts - the
-    Models page's figures (serve/models.py)."""
-    return ctx * (IK2_KV_BYTES + max(1, gpus) * IK2_ATTN_BYTES + (IK2_DSPARK_KV_BYTES if drafting else 0)) / 2**30
+    holds its layers'; --kv q8 about half the F16 cache's), the attention's scratch on each of the `gpus` GPUs, and the
+    drafter's own when it drafts - the Models page's figures (serve/models.py)."""
+    per = IK2_KV_Q8_BYTES if kv == "q8" else IK2_KV_BYTES
+    return ctx * (per + max(1, gpus) * IK2_ATTN_BYTES + (IK2_DSPARK_KV_BYTES if drafting else 0)) / 2**30
 
 
-def ik2_small_recommended_context(vram: float, ram: float, need: float, gpus: int = 1, drafting: bool = False) -> int:
+def ik2_small_recommended_context(vram: float, ram: float, need: float, gpus: int = 1, drafting: bool = False,
+                                  kv: str = IK2_SMALL_KV) -> int:
     """The context the setup recommends on this PC, as DeepSeek's (ds4_recommended_context): the largest of
     IK2_SMALL_CONTEXTS from IK2_SMALL_DEFAULT_CONTEXT (64K) up to IK2_SMALL_RECOMMENDED_CONTEXT (256K) whose cache fits in what VRAM +
     RAM hold beyond the model (need: ik2_small_memory_gb) - its cache sits in VRAM, the experts it displaces go to RAM.  Else
@@ -10752,7 +10724,7 @@ def ik2_small_recommended_context(vram: float, ram: float, need: float, gpus: in
         return IK2_SMALL_DEFAULT_CONTEXT
     spare = vram + ram - need
     fits = [c for c in IK2_SMALL_CONTEXTS if IK2_SMALL_DEFAULT_CONTEXT <= c <= IK2_SMALL_RECOMMENDED_CONTEXT and
-            ik2_small_kv_gb(c, gpus, drafting) <= spare]
+            ik2_small_kv_gb(c, gpus, drafting, kv) <= spare]
     return max(fits) if fits else IK2_SMALL_DEFAULT_CONTEXT
 
 
@@ -10772,13 +10744,14 @@ def ik2_small_models_dir(a, prev: dict) -> Path:
 
 def ik2_small_dir(a, models: Path, prev: dict, quant: str = IK2_SMALL_QUANT) -> Path:
     """The GGUF set's folder: --model-dir, else the folder of the setup before when it holds the set (its pack is
-    inside it), else <models folder>/Inkling-2-Small-GGUF/<the quant's folder> - unsloth's repo's layout."""
+    inside it), else <models folder>/Inkling-2-Small-GGUF/<the set's folder> - unsloth's repo's layout (UD-Q2_K_XL;
+    peasantsmith's set, at its repo's top: IQ2_XXS-mix)."""
     if a.model_dir:
         return Path(a.model_dir).expanduser().resolve()
     pack = flag_value([str(x) for x in prev.get("args") or []], "--pack")
     if pack and any((Path(pack).parent / n).exists() for n in ik2_small_entry(quant)["files"]):
         return Path(pack).parent
-    return models / IK2_GGUF_DIR / ik2_small_entry(quant)["folder"]
+    return models / IK2_GGUF_DIR / ik2_small_entry(quant)["local"]
 
 
 def ik2_small_mtp_dir(models: Path, prev: dict) -> Path:
@@ -10924,14 +10897,18 @@ def ik2_small_seed_profile(pack: Path) -> Path | None:
 
 def write_config_ik2_small(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                            index: Path | None, quant: str = IK2_SMALL_QUANT) -> Path:
-    """maya-inkling-2-small-hip.json and its start script.  The drafter's index is written whenever it is there
-    (--dspark-index), with --dspark none until the speed calibration finds that drafting pays here (DeepSeek's
-    setup's rule - the Models page switches it), the model's own sampling and thinking level at every setup; a setup
-    again keeps what the config before says that this one does not ask - where the server listens, its key, the env,
-    and the engine settings set by hand (the VRAM kept free, the layer split, the CPU lane's threads, an expert
-    profile, the prompt chunk, drafting and the drafts' floor, --mmap-experts).  The VRAM kept free (--reserve-mib, maya-ds4's flag):
-    DeepSeek's on AMD (--vram-reserve-mib, else hip_reserve_mib).  The GPUs: the server shows the engine the config's
-    "gpu" cards and splits the layers over them (--layer-split auto)."""
+    """maya-inkling-2-small-hip.json (peasantsmith's set: maya-inkling-2-small-iq2_xxs-mix-hip.json) and its start
+    script.  The engine settings the setup chooses (measured on 4x R9700: docs/INKLING2_AMD.md, "Setting it up"): the
+    context, the global layers' 8-bit cache (--kv q8: IK2_SMALL_KV), 2048-token prompt chunks
+    (IK2_SMALL_PREFILL_CHUNK), the VRAM kept free (--vram-reserve-mib, else IK2_SMALL_RESERVE_MIB), the drafter's index
+    whenever it is there (--dspark-index) with drafting on (--dspark on; the speed calibration, when asked for, settles
+    it - the Models page switches it), on RDNA 4 the env of IK2_SMALL_RDNA4_ENV, and on equal GPUs an even layer split
+    (ik2_small_even_split); the model's own sampling and thinking level at every setup.  A setup again keeps what the
+    config before says that this one does not ask - where the server listens, its key, the env, and the engine
+    settings set by hand (the VRAM kept free, the layer split, the cache's format, the CPU lane's threads, an expert
+    profile, the prompt chunk, drafting and the drafts' floor, --mmap-experts, --parallel).  The GPUs: the server
+    shows the engine the config's "gpu" cards and splits the layers over them (the config's "layer_split", else
+    --layer-split auto)."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
     cfg_path = ROOT / f"{Q.config_stem('ik2', quant)}-hip.json"
@@ -10940,34 +10917,60 @@ def write_config_ik2_small(a, pc: dict, meta: dict, pack: Path, ctx: int, models
     if index is not None:
         args += ["--dspark-index", str(index)]
     kept = keep_args([str(x) for x in old.get("args") or []], args,
-                     ("--reserve-mib", "--vram-experts", "--layer-split", "--cpu-threads", "--expert-profile",
+                     ("--reserve-mib", "--vram-experts", "--layer-split", "--cpu-threads", "--expert-profile", "--kv",
                       "--prefill-chunk", "--dspark", "--dspark-cum", "--rewind", "--short-prompt", "--mmap-experts",
                       "--parallel"))
+    if "--kv" not in args[:-1]:
+        args += ["--kv", IK2_SMALL_KV]
+    if "--prefill-chunk" not in args[:-1]:
+        args += ["--prefill-chunk", str(IK2_SMALL_PREFILL_CHUNK)]
     if "--dspark" not in args[:-1] and index is not None:
-        args += ["--dspark", "none"]                   # (until the speed calibration finds that drafting pays here)
+        args += ["--dspark", "on"]                     # (measured here: drafts pay on prose and code; the calibration,
+        #                                                 --drafting measure, can still turn it off)
     if getattr(a, "mmap_experts", None):   # given now: written, and a later setup keeps it (DeepSeek's, issue #422)
         set_arg(args, "--mmap-experts", a.mmap_experts)
         ok(f"the CPU lane's experts: --mmap-experts {a.mmap_experts}")
     if getattr(a, "parallel", None):   # given now: written, and a later setup keeps it (DeepSeek's)
         set_arg(args, "--parallel", a.parallel)
         ok(f"answers at once: {a.parallel} (--parallel; each its own context's caches in VRAM)")
-    # (the VRAM kept free on each GPU: as DeepSeek's setup writes it on AMD - --vram-reserve-mib, else hip_reserve_mib)
+    # (the VRAM kept free on each GPU: --vram-reserve-mib, else the engine's own 600 MiB - what it was measured with)
     if getattr(a, "vram_reserve_mib", None) is not None:   # given now: written, and a later setup keeps it
         set_arg(args, "--reserve-mib", a.vram_reserve_mib)
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib)")
     elif "--reserve-mib" not in args[:-1]:
-        mib = hip_reserve_mib(pc["gpus"])
-        set_arg(args, "--reserve-mib", mib)
-        ok(f"VRAM kept free on each GPU: {mib} MiB (the desktop and other programs on an AMD GPU allocate beside the "
-           "engine; --vram-reserve-mib changes it)")
+        set_arg(args, "--reserve-mib", IK2_SMALL_RESERVE_MIB)
+        ok(f"VRAM kept free on each GPU: {IK2_SMALL_RESERVE_MIB} MiB (a GPU that also drives a display wants more: "
+           f"{ME} --setup --vram-reserve-mib 2048, for one)")
+    ok("the cache and the prompt: " + " ".join(f"{f} {flag_value(args, f)}" for f in ("--kv", "--prefill-chunk")))
     inst = {"family": "ik2", "ik2_quant": quant, "quant": Q.OTHERS[("ik2", quant)]}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": IK2_SMALL_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]], "backend": "hip",
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
+    if old.get("layer_split") and len(str(old["layer_split"]).split(",")) == len(pc["gpus"]) - 1:
+        cfg["layer_split"] = old["layer_split"]        # (set by hand, or by a setup before, for as many GPUs: kept)
+        kept.append(f"layer split {old['layer_split']}")
+    elif "--layer-split" not in args[:-1]:
+        even = ik2_small_even_split(pc["gpus"], pack)
+        if even:
+            cfg["layer_split"] = even
+            ok(f"layer split: {even} (the same number of layers on each GPU; without it the engine's automatic "
+               "split gives the last GPU fewer)")
     kept += keep_server_settings(cfg, old, a)
     env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if ik2_small_rdna4(pc["gpus"]):                    # (RDNA 4: its kernels on, where the env does not set them)
+        new = {k: v for k, v in IK2_SMALL_RDNA4_ENV.items() if k not in env}
+        env.update(new)
+        if new:
+            ok("RDNA 4: " + " ".join(f"{k}={v}" for k, v in new.items()) + " (the prompt's flash attention, the "
+               "decode attention on the matrix cores)")
+    else:                                              # (RDNA 3 or mixed: gfx12's own kernels off)
+        off = [k for k in IK2_SMALL_RDNA4_ENV if k in env]
+        for k in off:
+            env.pop(k)
+        if off:
+            ok("not every GPU is RDNA 4: " + ", ".join(off) + " left out (RDNA 4 kernels)")
     if env:
         cfg["env"] = env
     if a.host:
@@ -10986,6 +10989,61 @@ def write_config_ik2_small(a, pc: dict, meta: dict, pack: Path, ctx: int, models
     return cfg_path
 
 
+def ik2_small_rdna4(gpus: list) -> bool:
+    """Whether every GPU the model runs on is RDNA 4 (gfx12: Radeon AI PRO R9700, RX 9070 ...) - the engine's gfx12
+    kernels (IK2_SMALL_RDNA4_ENV) are written for them only."""
+    return bool(gpus) and all(str(g.get("arch") or "").startswith("gfx12") for g in gpus)
+
+
+def ik2_small_even_split(gpus: list, pack: Path) -> str | None:
+    """The config's "layer_split" for these GPUs: the same number of layers on each ("12,24,36" for 48 layers on
+    four; the first layer of each GPU after the first) when they are two or more of the same VRAM and the layers
+    divide evenly - the routed experts fill what each GPU has left, so the GPU with the output head and the drafter
+    holds fewer of them rather than fewer layers.  Measured on 4x R9700: a 38.9K-token prompt read 7% faster than
+    with the engine's automatic split (13 / 13 / 13 / 9), decode the same.  None (the engine's automatic split):
+    one GPU, GPUs of different sizes, or the pack's layer count not readable."""
+    n = len(gpus)
+    sizes = [float(g.get("vram_gb") or 0) for g in gpus]
+    if n < 2 or min(sizes) <= 0 or max(sizes) - min(sizes) > 1.0:
+        return None
+    try:
+        geo = dict(ln.partition(" ")[::2] for ln in (pack / "inkling2.txt").read_text(encoding="utf-8").splitlines())
+        layers = int(geo["n_layer"])
+    except (OSError, KeyError, ValueError):
+        return None
+    if layers % n or layers // n < 1:
+        return None
+    return ",".join(str(layers // n * i) for i in range(1, n))
+
+
+def ik2_small_quants() -> list:
+    """Inkling 2 Small's file sets download-small.json has (IK2_SMALL_QUANTS' order: unsloth's first)."""
+    have = read_json(IK2_SMALL_MANIFEST).get("quants") or {}
+    return [k for k in IK2_SMALL_QUANTS if k in have] or [IK2_SMALL_QUANT]
+
+
+def ik2_small_quant(a, prev: dict) -> str:
+    """Inkling 2 Small's file set: the one --model named (inkling-2-small: unsloth's UD-Q2_K_XL;
+    inkling-2-small-iq2_xxs-mix: peasantsmith's), else asked - the set up before is the default, else unsloth's."""
+    if getattr(a, "ik2_quant", None) in IK2_SMALL_QUANTS:
+        return a.ik2_quant
+    before = str((prev.get("installer") or {}).get("ik2_quant") or "").lower()
+    keys = ik2_small_quants()
+    if len(keys) == 1:
+        return keys[0]
+    default = keys.index(before) if before in keys else 0
+    rows = []
+    for k in keys:
+        m = ik2_small_entry(k)
+        rows.append((Q.OTHERS[("ik2", k)], f"{m['download_gb']:.0f} GB",
+                     f"about {m['memory_gb']:.0f} GB of VRAM and RAM together; " +
+                     ("the default; it predicted held-out prose and code a little better in our tests"
+                      if k == IK2_SMALL_QUANT else
+                      "27% smaller: more of the experts in VRAM, half the RAM, a little faster on 4x R9700; a "
+                      "little worse on held-out prose and code, level on chat (docs/INKLING2_AMD.md)")))
+    return keys[choose("Files?", [f"Which files of {IK2_SMALL_SHOWN}:"], rows, default, a.yes)]
+
+
 def set_up_ik2_small(a, prev: dict) -> Path | None:
     """Inkling 2 Small's steps 1-9, on AMD only (maya-ik2's HIP build; on NVIDIA maya-ik2 has no setup yet -
     check_pc says so and stops): the PC (AMD on Linux; the memory, as DeepSeek's setup: below
@@ -10994,15 +11052,25 @@ def set_up_ik2_small(a, prev: dict) -> Path | None:
     DeepSeek's), the engine (build-hip/maya-ik2), unsloth's UD-Q2_K_XL set, the model's DSpark drafter (converted
     to the engine's Q8_0 copy), the pack with its expert profile, the config, and the speed calibration - the drafter
     or none, as DeepSeek's (--drafting measure | on | off).  Files already there are used as they are: nothing is
-    downloaded, converted or packed again."""
-    quant = IK2_SMALL_QUANT
-    name = Q.shown("ik2", quant)
+    downloaded, converted or packed again.  Its file set: unsloth's UD-Q2_K_XL or peasantsmith's IQ2_XXS-mix
+    (ik2_small_quant), each its own config."""
+    a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
     pc = check_pc(a, "ik2")                            # 1
     prev_args = [str(x) for x in prev.get("args") or []]
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    n = len(pc["gpus"])
+    if not 2 <= n <= 4:
+        warn(f"{IK2_SMALL_SHOWN} has been run on four GPUs and is meant for two to four: {n} is untested")
+    if not ik2_small_rdna4(pc["gpus"]):
+        ok("not every GPU is RDNA 4: the engine's RDNA 4 kernels (the prompt's flash attention, the decode attention "
+           "on the matrix cores) stay off - it has been run on RDNA 4 (Radeon AI PRO R9700) only so far")
+    step(2, "your choices")                            # 2
+    quant = ik2_small_quant(a, prev)
+    name = Q.shown("ik2", quant)
+    ok(f"files: {name}")
     total, _ = mem_gb()
     vram = sum(float(g.get("vram_gb") or 0) for g in pc["gpus"])
-    need = ik2_small_memory_gb()
+    need = ik2_small_memory_gb(quant)
     if total > 0 and vram + total < need:              # (DeepSeek's check: said, the setup goes on)
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{need:.0f} GB that hold {name} - the "
              "most used of the experts VRAM does not hold are copied into RAM and the others read in place from the "
@@ -11011,14 +11079,13 @@ def set_up_ik2_small(a, prev: dict) -> Path | None:
     else:
         ok(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: they hold {name} (about {need:.0f} GB), the experts "
            "VRAM does not hold in RAM")
-    step(2, "your choices")                            # 2
-    ok(f"files: {name} (unsloth's GGUF; on this engine the one set of files)")
-    n = len(pc["gpus"])
-    rec = ik2_small_recommended_context(vram, total, need, n, True)   # (the drafter's cache counted: the calibration may draft)
+    kv = flag_value(prev_args, "--kv") or IK2_SMALL_KV
+    rec = ik2_small_recommended_context(vram, total, need, n, True, kv)   # (the drafter's cache counted: it drafts)
     ctx = choose_context(a, prev_ctx, IK2_SMALL_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
-       f"; its cache: {ik2_small_kv_gb(ctx, n, True):.1f} GB of VRAM across the GPUs, whose experts then live in RAM")
-    if ctx > rec and total > 0 and ik2_small_kv_gb(ctx, n, True) > vram + total - need:
+       f"; its cache: {ik2_small_kv_gb(ctx, n, True, kv):.1f} GB of VRAM across the GPUs, whose experts then live in "
+       "RAM")
+    if ctx > rec and total > 0 and ik2_small_kv_gb(ctx, n, True, kv) > vram + total - need:
         warn(f"a {context_label(ctx)} context's cache leaves too little of this PC's memory for the model's experts: "
              f"{context_label(rec)} fits (the experts RAM does not hold are then read from the SSD, slower)")
     models = ik2_small_models_dir(a, prev)
@@ -11036,12 +11103,12 @@ def set_up_ik2_small(a, prev: dict) -> Path | None:
         ok("expert profile: the pack starts from Inkling 2's shipped one (the most routed experts placed in VRAM at "
            "the load); the engine adds what this PC routes to it")
     step(7, "images")                                  # 7
-    ok(f"{IK2_SMALL_SHOWN} on this engine: text only (tool calls, thinking)")
+    ok(f"{IK2_SMALL_SHOWN} on this engine: text only for now - no pictures (planned); tool calls and thinking work")
     if index is None:
         ok("drafting: none - no DSpark drafter (a setup again downloads and converts it)")
     cfg_path = write_config_ik2_small(a, pc, meta, pack, ctx, models, d, index, quant)   # 8
-    if CDS.has_drafter(read_json(cfg_path)):           # 9 (as DeepSeek's: the drafter measured on this PC, or chosen)
-        how = drafting_choice(a, "The DSpark drafter", "10-30")
+    if CDS.has_drafter(read_json(cfg_path)):           # 9 (drafting on - measured on RDNA 4; --drafting measure | off)
+        how = drafting_choice(a, "The DSpark drafter", "10-30") if getattr(a, "drafting", None) else "on"
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
         else:
@@ -11720,7 +11787,7 @@ def model_option(a) -> str | None:
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:
         return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(i for _, _, _, i in Q.QUANTS) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (experimental), {Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN} (AMD), or a GLM-5.3-Flash download: " + ", ".join(MODELS))
+                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (experimental), {Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN} (AMD; {Q.IK2_SMALL_PS_IDS[0]}: peasantsmith's files), or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
         a.model = key
@@ -11733,8 +11800,11 @@ def model_option(a) -> str | None:
         if key is not None:
             a.qwen_quant = key
         return None
-    if family == "ik2":                                  # (Inkling-2-Mini: unsloth's UD-Q4_K_XL; Inkling-2-Small: UD-Q2_K_XL on AMD)
-        a.model = IK2_SMALL if key == Q.IK2_SMALL_QUANT else IK2
+    if family == "ik2":                                  # (Inkling-2-Mini: unsloth's UD-Q4_K_XL; Inkling-2-Small on AMD:
+        #                                                     unsloth's UD-Q2_K_XL or peasantsmith's IQ2_XXS-mix)
+        a.model = IK2_SMALL if key in IK2_SMALL_QUANTS else IK2
+        if a.model == IK2_SMALL:
+            a.ik2_quant = key
         return None
     a.model, flag = {"deepseek": (DS4, "ds4_quant"), "hy4": (HY4, "hy4_quant")}.get(family, (MM3, "mm3_quant"))
     if key is not None:
@@ -11837,7 +11907,8 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash: answer up to N requests at once "
+                    help="Inkling 2 Small (AMD), GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash: answer up "
+                         "to N requests at once "
                          "(1-8, default 1), kept in the config: they are decoded together, more tokens per second in "
                          "all; each extra conversation keeps its own context in VRAM, which the expert cache gives "
                          "up (MiniMax: no KV streaming and no DSpark while N is above 1); Qwen-3.8-Flash-Next and "
@@ -11897,7 +11968,7 @@ def main() -> int:
                          "otherwise), on = draft with it, off = without it - both skip the measuring.  Hy4-Flash's "
                          "sizes: on = the MTP block where it fits in the VRAM, else the size's DFly2 drafter; mtp / "
                          "dfly2 = that one alone (another model: the same as on).  Inkling 2 Small: its DSpark "
-                         "drafter, as DeepSeek's")
+                         "drafter, on unless this says measure or off")
     ap.add_argument("--fast-drafting", choices=["on", "off"],
                     help="Hy4-Flash's sizes on a small card (a setup setting, kept in the config): where the DFly2 "
                          "drafter has no room beside the cache's F16 rows at the context chosen, on keeps that context "
@@ -11930,7 +12001,8 @@ def main() -> int:
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "maya.sh"), *sys.argv[1:]], dict(os.environ, MAYA_SH="1"))
     version = maya_version()
-    say(f"Project Maya v{version} - GLM-5.3-Flash, {DS4}, {MM3} or {HY4} on your own GPU(s).")
+    say(f"Project Maya v{version} (maya-inkling-amd) - {IK2_SMALL_SHOWN} on AMD GPUs, or {IK2_SHOWN}, on your own "
+        "GPU(s).")
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:

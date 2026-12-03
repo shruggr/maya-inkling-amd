@@ -60,6 +60,7 @@ class Names(unittest.TestCase):
         self.assertEqual(maya.qwen_entry()["repo"], "peasantsmith/CYBER-FROST-3.8-PS-GUFF")
         self.assertEqual(Q.config_stem("qwen", "q5_k_m"), "maya-cyber-frost")
 
+    @unittest.skip("maya-inkling-amd lists the two Inkling 2 models only (choose_family: tools/test_setup_ik2_amd.py Names)")
     def test_the_setups_pickers(self):
         """The model picker's row, and the step lines of its setup, name it as the screen does; DeepSeek's row no
         longer offers UD-Q4_K_XL."""

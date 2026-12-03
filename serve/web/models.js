@@ -1063,6 +1063,7 @@ function Download() {
     <b>Download a model</b>
     <span>The setup's own download: it resumes where it stopped, checks every file's sha256, then builds the pack and writes the model's config, which appears in the list.</span>
     ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>` : !C ? html`<span role="status">Reading the catalog…</span>`
+      : !C.models.some((c) => c.group !== "other") ? C.models.map(row)   // (only other makers' files: no heading for them)
       : html`${C.models.filter((c) => c.group !== "other").map(row)}
         ${C.models.some((c) => c.group === "other") ? html`<b class="mdl-add__group">Other quants</b>
           <span>Files by other makers that the setup also downloads and runs: the same download, checks and pack.</span>

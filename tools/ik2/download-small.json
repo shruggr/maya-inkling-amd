@@ -1,5 +1,5 @@
 {
- "_": "Inkling 2 Small's files for maya-ik2's AMD build (docs/INKLING2_AMD.md): unsloth's UD-Q2_K_XL GGUF set (tools/ik2/pack_gguf.py packs it in place), and the model's DSpark drafter - Thinking Machines' own mtp.safetensors with the config.json that describes it (tools/ik2/convert_dspark.py makes the engine's Q8_0 copy and its index, docs/INKLING2_DSPARK.md). Each file: [bytes, sha256], at the pinned revision. \"memory_gb\": the VRAM + RAM (GiB) that hold the whole model, the context aside - ceil(these files' 190.9 GiB + the engine's 8 GiB RAM margin + the drafter's 3.2 GiB): its experts outside VRAM are copied into RAM, never read from the SSD (maya.py's IK2_MEMORY_GB says where each part comes from).",
+ "_": "Inkling 2 Small's files for maya-ik2's AMD build (docs/INKLING2_AMD.md): unsloth's UD-Q2_K_XL GGUF set (the default) or peasantsmith's IQ2_XXS-mix (\"quants\": a set from another repo names its own \"repo\" and \"revision\"; \"local_folder\": its folder here under Inkling-2-Small-GGUF when the repo keeps the files at its top) - tools/ik2/pack_gguf.py packs either in place - and the model's DSpark drafter - Thinking Machines' own mtp.safetensors with the config.json that describes it (tools/ik2/convert_dspark.py makes the engine's Q8_0 copy and its index, docs/INKLING2_DSPARK.md). Each file: [bytes, sha256], at the pinned revision. \"memory_gb\": the VRAM + RAM (GiB) that hold the whole model, the context aside - ceil(the set's files (unsloth's 190.9 GiB, peasantsmith's 139.7) + the engine's 8 GiB RAM margin + the drafter's 3.2 GiB): its experts outside VRAM are copied into RAM, never read from the SSD (maya.py's IK2_MEMORY_GB says where each part comes from).",
  "repo": "unsloth/Inkling-2-Small-GGUF",
  "revision": "3428220b50899e44a7f484c0d8a997e7ac2e9515",
  "quants": {
@@ -32,6 +32,31 @@
     ]
    },
    "memory_gb": 203
+  },
+  "iq2_xxs-mix": {
+   "repo": "peasantsmith/Inkling-2-Small-GGUF",
+   "revision": "929dc580eef5d7bbf32c53bcbce1c2280813f3c7",
+   "folder": "",
+   "local_folder": "IQ2_XXS-mix",
+   "files": {
+    "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf": [
+     47542073792,
+     "a6db219302258a24624b8fc30d66767d3d940a4c37aacd13e5d65a7822661355"
+    ],
+    "Inkling-2-Small-IQ2_XXS-mix-00002-of-00004.gguf": [
+     47737423904,
+     "6142dea565316e1d1f71689fa04ade629f4b71f11d3242e042f0bf7c09c56594"
+    ],
+    "Inkling-2-Small-IQ2_XXS-mix-00003-of-00004.gguf": [
+     47672469440,
+     "79ef9c2084c348a5d163f950baf8960a50554c7d245029d383d7875e51e4f43a"
+    ],
+    "Inkling-2-Small-IQ2_XXS-mix-00004-of-00004.gguf": [
+     7060083040,
+     "8b819c2bcee20f0176e27356408dafa5481be9562794545e73c9189667bd4d2f"
+    ]
+   },
+   "memory_gb": 151
   }
  },
  "drafter": {

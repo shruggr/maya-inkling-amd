@@ -123,7 +123,7 @@ def is_ik2_mini(cfg: dict) -> bool:
     model_name or its GGUF's name) rather than Inkling-2-Small (the AMD setup's record names its set, UD-Q2_K_XL)."""
     inst = cfg.get("installer") or {}
     if inst.get("ik2_quant"):
-        return str(inst["ik2_quant"]).lower() != IK2_SMALL_QUANT
+        return str(inst["ik2_quant"]).lower() not in IK2_SMALL_QUANTS
     args = [str(a) for a in cfg.get("args") or []]
     gguf = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
     return "mini" in str(cfg.get("model_name") or "").lower() or "mini" in Path(gguf).name.lower()
@@ -230,10 +230,12 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: maya.IK2)
-          ("ik2", "ud-q2_k_xl"): "unsloth UD-Q2_K_XL"}  # (unsloth's GGUF set of Inkling-2-Small on AMD: maya.IK2_SMALL)
+          ("ik2", "ud-q2_k_xl"): "unsloth UD-Q2_K_XL",  # (unsloth's GGUF set of Inkling-2-Small on AMD: maya.IK2_SMALL)
+          ("ik2", "iq2_xxs-mix"): "peasantsmith IQ2_XXS-mix"}   # (peasantsmith's smaller set of it, the same engine)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
 SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
-             ("ik2", "ud-q2_k_xl"): "Inkling 2 Small"}   # (Inkling-2-Small's set on AMD, beside Inkling-2-Mini's)
+             ("ik2", "ud-q2_k_xl"): "Inkling 2 Small",   # (Inkling-2-Small's sets on AMD, beside Inkling-2-Mini's)
+             ("ik2", "iq2_xxs-mix"): "Inkling 2 Small"}
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
 # unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next: the setup ids it is asked for by (the first: the Models page's)
@@ -249,6 +251,11 @@ IK2_QUANT = "ud-q4_k_xl"
 # ids it is asked for by (the first: the Models page's)
 IK2_SMALL_IDS = ("inkling-2-small", "inkling-2-small-ud-q2_k_xl", "inkling2-small", "ik2-small")
 IK2_SMALL_QUANT = "ud-q2_k_xl"
+# its second file set: peasantsmith's IQ2_XXS-mix (150 GB; the routed experts' gate and up apart, which the engine and
+# its pack tool read beside unsloth's fused gate | up) - the setup ids it is asked for by (the first: the Models page's)
+IK2_SMALL_PS_IDS = ("inkling-2-small-iq2_xxs-mix", "inkling2-small-iq2_xxs-mix", "ik2-small-iq2_xxs-mix")
+IK2_SMALL_PS = "iq2_xxs-mix"
+IK2_SMALL_QUANTS = (IK2_SMALL_QUANT, IK2_SMALL_PS)   # (Inkling-2-Small's sets: unsloth's, the default, first)
 # --mm3-quant also takes the tier as DeepSeek's --ds4-quant does (maya-xs), beside its first names (gguf-xs)
 MM3_QUANT_ALIASES = {"maya-xs": "gguf-xs", "maya-s": "gguf-s"}
 
@@ -285,7 +292,10 @@ def config_stem(family: str, key: str | None) -> str | None:
         return "maya-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "maya-cyber-frost"
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
         return "maya-hy4-flash"
-    if family == "ik2":                                # (Inkling-2-Mini: its one file set; Inkling-2-Small's on AMD)
+    if family == "ik2":                                # (Inkling-2-Mini: its one file set; Inkling-2-Small's on AMD -
+        #                                                   peasantsmith's set its own config beside unsloth's)
+        if key == IK2_SMALL_PS:
+            return "maya-inkling-2-small-" + IK2_SMALL_PS
         return "maya-inkling-2-small" if key == IK2_SMALL_QUANT else "maya-inkling-2-mini"
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
 
@@ -313,8 +323,10 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "hy4", None
     if low in IK2_IDS:                                 # (Inkling-2-Mini: one file set, unsloth's UD-Q4_K_XL)
         return "ik2", IK2_QUANT
-    if low in IK2_SMALL_IDS:                           # (Inkling-2-Small on AMD: one file set, unsloth's UD-Q2_K_XL)
+    if low in IK2_SMALL_IDS:                           # (Inkling-2-Small on AMD: unsloth's UD-Q2_K_XL, the default)
         return "ik2", IK2_SMALL_QUANT
+    if low in IK2_SMALL_PS_IDS:                        # (Inkling-2-Small on AMD: peasantsmith's IQ2_XXS-mix)
+        return "ik2", IK2_SMALL_PS
     for f in ("deepseek", "minimax", "qwen", "hy4"):
         if low == MODEL[f].lower():
             return f, None

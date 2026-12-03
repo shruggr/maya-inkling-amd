@@ -51,15 +51,17 @@ class Family(unittest.TestCase):
         self.assertEqual(maya.choose_family(args(model_dir="/x"), {}), "deepseek")
         self.assertEqual(maya.choose_family(args(gguf_dir="/x"), {}), "glm")
         self.assertEqual(maya.choose_family(args(draft="dflash2"), {}), "glm")
-        self.assertEqual(maya.choose_family(args(backend="hip"), {}), "glm")   # (asked: the default, GLM)
+        self.assertEqual(maya.choose_family(args(backend="hip"), {}), "ik2")   # (asked: the default, Inkling 2 Small -
+        #                                                                         this project's list)
 
     def test_default_is_the_model_before(self):
         ds4 = {"exe": "/m/build/maya-ds4", "args": ["--pack", "/m/maya-ds4", "--max-context", "65536"]}
         glm = {"exe": "/m/build/maya", "args": ["--glm-pack", "/m/pack"]}
         with patch.object(maya.S, "gpus", return_value=[]), patch.object(maya, "say", lambda *a: None):
-            self.assertEqual(maya.choose_family(args(), ds4), "deepseek")
-            self.assertEqual(maya.choose_family(args(), glm), "glm")
-            self.assertEqual(maya.choose_family(args(), {}), "glm")
+            # (maya-inkling-amd lists the two Inkling 2 models only: another model's config before is no default)
+            self.assertEqual(maya.choose_family(args(), ds4), "ik2")
+            self.assertEqual(maya.choose_family(args(), glm), "ik2")
+            self.assertEqual(maya.choose_family(args(), {}), "ik2")
         self.assertEqual(maya.config_family(ds4), "deepseek")
         self.assertEqual(maya.config_family(glm), "glm")
         self.assertEqual(maya.config_family({"installer": {"family": "deepseek"}}), "deepseek")
@@ -1890,7 +1892,8 @@ class TwoSizes(unittest.TestCase):
         return {m["quant"]: m["file"] for m in self.M.listing(self.root, None)["models"]}
 
     def installed(self) -> set:
-        cat = self.P.catalog(self.root, {}, {"backend": "cuda"}, [86], other_sizes={})
+        with patch.object(self.P, "LISTED_FAMILIES", None):          # (every family, as upstream lists them)
+            cat = self.P.catalog(self.root, {}, {"backend": "cuda"}, [86], other_sizes={})
         return {m["id"] for m in cat if m["installed"]}
 
     def test_one_size_keeps_the_name_it_always_had(self):

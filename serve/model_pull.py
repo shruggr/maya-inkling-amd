@@ -37,11 +37,17 @@ GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 #  the setup id: maya_quants.QWEN_UD_IDS[0])
 QWEN_OTHER = (("qwen-ud-iq2_xs", "qwen", "ud-iq2_xs", "unsloth"),)
 # (Inkling-2-Mini on maya-ik2, an experimental preview: unsloth's UD-Q4_K_XL - the setup id: maya_quants.IK2_IDS[0];
-#  Inkling-2-Small on AMD: unsloth's UD-Q2_K_XL, the files maya-ik2's AMD build runs - maya_quants.IK2_SMALL_IDS[0])
-IK2_OTHER = ((Q.IK2_IDS[0], "ik2", Q.IK2_QUANT, "unsloth"), (Q.IK2_SMALL_IDS[0], "ik2", Q.IK2_SMALL_QUANT, "unsloth"))
+#  Inkling-2-Small on AMD: unsloth's UD-Q2_K_XL or peasantsmith's IQ2_XXS-mix, the files maya-ik2's AMD build runs -
+#  maya_quants.IK2_SMALL_IDS[0], IK2_SMALL_PS_IDS[0])
+IK2_OTHER = ((Q.IK2_IDS[0], "ik2", Q.IK2_QUANT, "unsloth"), (Q.IK2_SMALL_IDS[0], "ik2", Q.IK2_SMALL_QUANT, "unsloth"),
+             (Q.IK2_SMALL_PS_IDS[0], "ik2", Q.IK2_SMALL_PS, "peasantsmith"))
 OTHER = tuple([(f"deepseek-{k}", "deepseek", k, by) for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
-GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
+GATED = ("abliterated-128g", "abliterated-256g")
+# the models this project (maya-inkling-amd) lists to download and set up: the two Inkling 2 models.  The others'
+# entries stay in the tables above (their configs here still run, and the setup still takes them by name), unlisted:
+# upstream Project Maya serves them (None: every family, as upstream lists them - its tests)
+LISTED_FAMILIES = ("ik2",)     # (orcarouter's repo is gated: the setup sends the user's HF token)
 EXL3_MIN_CC = 70                                     # (maya.DS4_MIN_CC / mm3_min_cc: the EXL3 quants from V100 on)
 QWEN_MIN_CC = 70                                     # (maya.QWEN_MIN_CC: the Qwen path from V100 on)
 IK2_MIN_CC = 80                                      # (maya.IK2_MIN_CC: maya-ik2's kernels, RTX 30 / A100 on)
@@ -53,7 +59,7 @@ def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
     AMD; GLM's EXL3 quants anywhere but Metal."""
     if backend == "metal":
         return False
-    if fam == "ik2" and key == Q.IK2_SMALL_QUANT:      # (Inkling-2-Small: maya-ik2's AMD build - the setup's check_pc)
+    if fam == "ik2" and key in Q.IK2_SMALL_QUANTS:     # (Inkling-2-Small: maya-ik2's AMD build - the setup's check_pc)
         return backend == "hip"
     if fam in ("deepseek", "minimax") and backend != "hip" and ccs:   # (their EXL3 quants and DeepSeek's GGUFs:
         return max(ccs) >= EXL3_MIN_CC                                  # maya-ds4's / maya-mm3's kernels, V100 on)
@@ -69,7 +75,7 @@ def _note(fam: str, key: str, backend: str) -> str:
     if key in GATED:
         out.append("gated repo: needs your Hugging Face token (HF_TOKEN or `hf auth login`)")
     if fam == "ik2":
-        out.append("text only; with the model's DSpark drafter" if key == Q.IK2_SMALL_QUANT else
+        out.append("text only for now (pictures are planned); with the model's DSpark drafter" if key in Q.IK2_SMALL_QUANTS else
                    "experimental preview: one NVIDIA GPU with 24 GB or more, Linux; text only")
     return "; ".join(out)
 
@@ -147,7 +153,7 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
                         "group": "maya" if own else "other", "by": "Maya" if own else m["repo"].split("/")[0],
                         "note": "text only",
                         "installed": ("glm", key) in have, "size_gb": m.get("download_gb")})
-    return out
+    return [e for e in out if LISTED_FAMILIES is None or e["family"] in LISTED_FAMILIES]
 
 
 G53_MIN_CC = 70                                      # (GLM-5.3's kernels: V100 on - the owner's scope, 2026-11-07)
@@ -203,8 +209,8 @@ def _other_sizes() -> dict:
                 gb = mk["download_gb"] - mk["files"].get(t, 0) / 1e9 + maya.ds4_abl_engram_gb() if t else mk["download_gb"]
             elif fam == "minimax":
                 gb = maya.mm3_models()[0]["download_gb"]
-            elif fam == "ik2" and key == Q.IK2_SMALL_QUANT:   # (Inkling-2-Small: its files and the drafter with them)
-                gb = maya.ik2_small_entry()["download_gb"] + maya.ik2_small_drafter_entry()["download_gb"]
+            elif fam == "ik2" and key in Q.IK2_SMALL_QUANTS:   # (Inkling-2-Small: its files and the drafter with them)
+                gb = maya.ik2_small_entry(key)["download_gb"] + maya.ik2_small_drafter_entry()["download_gb"]
             elif fam == "qwen":                        # (its files and the vision tower the setup fetches with them)
                 vision = maya.qwen_vision_model()
                 gb = maya.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
