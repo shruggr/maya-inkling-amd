@@ -105,7 +105,7 @@ context whose experts RAM cannot hold loads: 1M on this PC now loads with the dr
 47.2 tok/s), where it stopped at its start before.
 
 Engine flags (where maya-ds4 has the same setting, its name, unit, default and behaviour: `--max-context` 32768,
-`--reserve-mib` 600 - the setup writes DeepSeek's AMD figure, 3072 on a discrete card -, `--cpu-threads` 0 (a thread a
+`--reserve-mib` 600 - the setup writes the same, `--vram-reserve-mib` changes it -, `--cpu-threads` 0 (a thread a
 physical core; N: at most N), `--expert-profile` (`<pack>/expert-profile.bin`, read and written back; a pack's
 `default.prof` from before is read in its place), `--profile-readonly`, `--profile-out` (this run's routing alone),
 `--no-expert-cache`, `--mmap-experts on|off|auto` (auto here as off: "The experts VRAM does not hold"), `--parallel N`
@@ -390,7 +390,48 @@ cmake --build build-hip --target maya-ik2 -j
 LD_LIBRARY_PATH=$R/lib build-hip/maya-ik2 --pack <pack> ...
 ```
 
-`./maya.sh --setup` builds it as it builds the other engines. CMake hooks: `cmake/ik2_hip_engine.cmake`, `cmake/ik2_hip_kernels.cmake` and
+`./maya.sh --setup` builds it as it builds the other engines.
+
+## Setting it up (2026-12-02)
+
+```sh
+./maya.sh --setup --backend hip --model inkling-2-small                 # unsloth's UD-Q2_K_XL (205 GB), the default
+./maya.sh --setup --backend hip --model inkling-2-small-iq2_xxs-mix     # peasantsmith's IQ2_XXS-mix (150 GB)
+```
+
+Without `--model` the setup's list has two rows, Inkling 2 Small and Inkling-2-Mini's preview (this fork lists no
+other model: upstream Project Maya serves them; their setups are still here and `--model` names them); Inkling 2
+Small's row then asks which file set. Each set has its own config (`maya-inkling-2-small-hip.json`,
+`maya-inkling-2-small-iq2_xxs-mix-hip.json`) and its folder under `<models>/Inkling-2-Small-GGUF/` (`UD-Q2_K_XL`,
+`IQ2_XXS-mix`); the drafter (`<models>/Inkling-2-Small-MTP`) serves both. Files already there and whole (by size) are
+used as they are; the drafter's conversion took about a minute, the pack a few seconds.
+Text only for now: the engine has no picture path (no `GENI`), the server lists the model as text only and the setup
+downloads no picture encoder for Inkling 2 Small; pictures are planned. Inkling 2 Mini's pictures (upstream's engine)
+are as they were.
+
+What the setup writes, measured on 4x Radeon AI PRO R9700 (RDNA 4), 2026-11-24 .. 12-02 (rows S42 - S48 below):
+`--kv q8` (the global layers' cache in 8 bits: half its VRAM, +383 experts in VRAM with one conversation, +774 with
+two; a decode pass 26.3 -> 25.8 ms at 13K, 37.5 -> 34.9 ms at 200K; retrieval at 141K 9 of 9), `--prefill-chunk 2048`
+(the engine cuts a prompt into equal chunks by its number of new tokens, up to this size: a 38.9K prompt 1,315 ->
+1,781 tokens/s against 512), `--reserve-mib 600` (the VRAM each GPU keeps free; raise it with `--vram-reserve-mib`
+where a GPU also drives a display), `--dspark on` with the drafter's
+index, and on RDNA 4 only the env `IK2_HIP_ATTN_FLASH=1 IK2_HIP_FLASH_TS=512 IK2_HIP_ATTN_MMA=1 DS4_IQ_TC_RM=2` (the
+prompt's attention as one flash kernel: 38.9K 1,684 -> 1,967 tokens/s; the global layers' decode attention on the
+matrix cores: a pass at 200K 56.2 -> 37.5 ms; ds4_iq's 2-row register tiles: +4.7% on a 38.9K prompt, the same bits).
+The two attention kernels use gfx12's own WMMA instructions: on RDNA 3 (untested) the setup leaves the four off.
+`IK2_HIP_PF_SMALL_CHUNK` / `_UNTIL` are not written: the chunk rule reads them only with `IK2_HIP_PF_BY_POS=1`.
+
+The layer split: on two or more GPUs of the same VRAM the setup writes an even one into the config's `"layer_split"`
+(`12,24,36` on four, `16,32` on three, `24` on two); otherwise the server passes `--layer-split auto`, the engine's
+split by bytes (13 / 13 / 13 / 9 layers on four R9700s - the last GPU holds the output head and the drafter). The
+routed experts fill what each GPU has left after its layers, so an even split moves expert slots, not layers, off the
+last GPU: on four R9700s it read a 38.9K prompt 7% faster (1,180 -> 1,258 tokens/s), decode and the drafter the same,
+~313 MB free on every GPU. Two and three GPUs are not measured.
+
+Conversations at once: one by default (`--parallel` not written). `--parallel 2` (the setup's `--parallel 2`, or the
+Models page's "Answers at once") holds two, each with its own caches in VRAM: on this PC with 96K each, 9,651 of the
+18,432 experts in VRAM, against 10,045 with one conversation of 256K. A request alone still drafts; two at once decode together
+without drafts ("Several conversations at once" above). CMake hooks: `cmake/ik2_hip_engine.cmake`, `cmake/ik2_hip_kernels.cmake` and
 `cmake/ik2_hip_dspark.cmake`, included from CMakeLists.txt after Hy4's block inside `if(STRATA_ENABLE_HIP)`
 (`_strata_gpu_*` variables in scope; tests inside `if(STRATA_BUILD_TESTS)`).
 
@@ -797,12 +838,12 @@ with where it comes from (2026-11-20). Sources:
 | S3 | `IK2_SMALL_SHOWN` "Inkling 2 Small" | Name on screen | MODEL | GGUF `general.base_model.0.name` |
 | S4 | `tools/ik2/download-small.json` | Manifest | MAYA | DS4_MANIFEST maya.py, HY4_MANIFEST 808 |
 | S5 | `IK2_PACK` "maya-ik2" | Pack folder in the model's | MAYA | HY4_PACK "maya-hy4" maya.py |
-| S6 | `IK2_SMALL_QUANT` "ud-q2_k_xl" | Quant key | MODEL | unsloth's folder `UD-Q2_K_XL` (download-small.json; the local folder) |
+| S6 | `IK2_SMALL_QUANT` "ud-q2_k_xl" (the default); `IK2_SMALL_PS` "iq2_xxs-mix" | Quant keys | MODEL | unsloth's folder `UD-Q2_K_XL` (download-small.json; the local folder); peasantsmith's file names (`local_folder` `IQ2_XXS-mix`: its repo keeps the files at its top) |
 | S7 | `IK2_GGUF_DIR` "Inkling-2-Small-GGUF" | GGUF folder under models | MODEL | The repo name, `unsloth/Inkling-2-Small-GGUF` (download.json) |
 | S8 | `IK2_MTP_DIR` "Inkling-2-Small-MTP" | Drafter folder | CHOSEN (names) | This PC's folder name for Thinking Machines' repo |
 | S9 | `IK2_DSPARK` "maya-ik2-dspark-q8_0" | Drafter index folder | CHOSEN (names) | convert_dspark.py's Q8_0 index |
 | S10 | Removed | - | - | It was not used |
-| S11 | "maya-inkling-2-small-hip.json" (`maya_quants.config_stem` + "-hip") | Config file name | MAYA | "maya-inkling-2-mini.json", "maya-ds4-hip.json" maya.py |
+| S11 | "maya-inkling-2-small-hip.json", "maya-inkling-2-small-iq2_xxs-mix-hip.json" (`maya_quants.config_stem` + "-hip") | Config file name | MAYA | "maya-inkling-2-mini.json", "maya-ds4-hip.json" maya.py; a second set its own config, as DeepSeek's second size |
 | S12 | `IK2_SMALL_MODEL_NAME` "inkling-2-small" | API model name | MAYA | Lower-case ids: DS4_MODEL_NAME maya.py, HY4_MODEL_NAME 848 |
 | S13 | `IK2_SMALL_CONTEXTS` top 1048576 | Largest context offered | MODEL | inkling2.txt `context_length`; config `model_max_length` |
 | S14 | `IK2_SMALL_CONTEXTS` 32K .. 1M | Contexts offered | MAYA | DS4_CONTEXTS |
@@ -810,19 +851,19 @@ with where it comes from (2026-11-20). Sources:
 | S16 | `IK2_SMALL_RECOMMENDED_CONTEXT` 262144 | Highest recommendation | MAYA | DS4_RECOMMENDED_CONTEXT (DeepSeek's reason: its indexer's quadratic cost). maya-ik2 has been run end to end with a server at 256K and prompts up to 109,464 tokens (W2) |
 | S17 | IK2_KV_BYTES 32768 + IK2_ATTN_BYTES 1560 on each GPU (+ IK2_DSPARK_KV_BYTES 6400 while it drafts) | Cache VRAM per context token | DERIVED | From the engine's allocations (serve/models.py says which): the global layers' K / V rows; each GPU's attention_split scratch, 48 x 130 floats a 16-key tile (past its 58 MB floor, 37,152 positions); the SWA rings are 7168 rows (E40) whatever the context. The setup and the page read the same constants |
 | S18 | `IK2_DSPARK_KV_BYTES` 6400 | The drafter's per token | DERIVED | = D10 |
-| S19 | `IK2_SMALL_MEMORY_GB` 203 (download-small.json the same) | VRAM + RAM that must hold the model | DERIVED | ceil(files 190.9 GiB + the engine's RAM margin 8 GiB + the drafter's 3.47 GB = 3.2 GiB) |
+| S19 | `IK2_SMALL_MEMORY_GB` 203 (download-small.json the same); peasantsmith's 151 | VRAM + RAM that must hold the model | DERIVED | ceil(files 190.9 GiB + the engine's RAM margin 8 GiB + the drafter's 3.47 GB = 3.2 GiB); peasantsmith's files 139.7 GiB |
 | S20 | `IK2_DSPARK_GB` 3.47 | Drafter's VRAM added to the need | MEASURED | The last GPU's free VRAM after the load's warm-up with the drafter and without it: 25124 against 28438 MiB at 32K ("VRAM" above) |
 | S21 | `data/expert-profile-ik2.bin` | Shipped expert profile | MEASURED | The path follows DS4_PROFILE (maya.py). The contents equal the pack's default.prof byte for byte: 15,139,200 routings = 39,425 tokens x 48 x 8. **The corpus is not recorded** (commit 8d4e2c7 says only "the profile the AMD runs used"). |
-| S22 | Set up on AMD under Linux only | Platform gate | CHOSEN (scope) | Inkling-2-Small on maya-ik2's CUDA build has no setup yet (Inkling-2-Mini's preview has) |
+| S22 | Set up on AMD under Linux only | Platform gate | CHOSEN (scope) | Inkling-2-Small on maya-ik2's CUDA build has no setup in this fork, and was not run (Inkling-2-Mini's preview has one); the model list's row and check_pc say so |
 | S23 | VRAM + RAM < need: a warning, the setup goes on | Memory gate | MAYA | DeepSeek's check (check_pc); the warning says the experts RAM does not hold are then read from the SSD (--mmap-experts auto), slower |
 | S24 | Recommendation pool `vram + ram - need` | Context recommendation | MAYA | ds4_recommended_context |
 | S25 | 64K when RAM is unreadable or nothing fits | Fallback | MAYA | maya.py |
 | S26 | Warn when a chosen context's cache does not fit | Warning | CHOSEN (warning) | A chosen context whose cache leaves the experts too little: said, on the same pool as S24 |
-| S27 | `--reserve-mib` = `--vram-reserve-mib`, else hip_reserve_mib: 3072 (1024 on a Linux APU) | VRAM kept free | MAYA | DeepSeek's setup maya.py; hip_reserve_mib maya.py |
-| S28 | `--dspark none` until the speed calibration; `--drafting measure \| on \| off` | Setup's drafting default | MAYA | DeepSeek's setup and tools/calibrate_ds4.py (now taking maya-ik2's --dspark-index) |
+| S27 | `--reserve-mib` = `--vram-reserve-mib`, else `IK2_SMALL_RESERVE_MIB` 600 | VRAM kept free | MEASURED | The engine's own default (E-table), what every measurement here ran with (no display on the cards). hip_reserve_mib's 3072 (DeepSeek's AMD rule, for a desktop on the card) left ~1,000 fewer experts in VRAM; a GPU that drives a display wants more |
+| S28 | `--dspark on`; `--drafting measure` runs the speed calibration, `--drafting off` writes none | Setup's drafting default | MEASURED | Drafts pay on RDNA 4 for prose, code and copying (Status, INKLING2_DSPARK.md); the calibration (DeepSeek's, tools/calibrate_ds4.py) on request |
 | S29 | A setup again keeps the config's --dspark; the calibration or --drafting then sets it | Re-setup rule | MAYA | write_config_ds4's keep_args |
 | S30 | Port 8080 | Default port | MAYA | maya.py |
-| S31 | Kept flags `--reserve-mib --vram-experts --layer-split --cpu-threads --expert-profile --prefill-chunk --dspark-cum --rewind --short-prompt --mmap-experts --parallel` | Hand-set flags a re-setup keeps | CHOSEN (list) | Every engine setting the setup does not ask, now with --dspark, --mmap-experts and --parallel (DeepSeek's list keeps them; the setup's --mmap-experts and --parallel are written, as DeepSeek's; PARALLEL_FAMILIES has ik2) |
+| S31 | Kept flags `--reserve-mib --vram-experts --layer-split --cpu-threads --expert-profile --kv --prefill-chunk --dspark --dspark-cum --rewind --short-prompt --mmap-experts --parallel`, the config's `"layer_split"` and `"env"` | Hand-set settings a re-setup keeps | CHOSEN (list) | Every engine setting the setup does not ask (DeepSeek's list keeps them; the setup's --mmap-experts and --parallel are written, as DeepSeek's; PARALLEL_FAMILIES has ik2). The RDNA 4 env (S44) is taken out on a re-setup where not every GPU is gfx12 |
 | S32 | Sampling and effort from `MODEL_DEFAULTS["ik2"]` | Written into the config | MODEL | = T24 |
 | S33 | "about a minute" | Conversion message | MEASURED | DSPARK.md (33 s niced, for both types) |
 | S34 | `convert_dspark.py --type q8_0` | Only the Q8_0 copy is made | MEASURED | DSPARK.md |
@@ -831,8 +872,15 @@ with where it comes from (2026-11-20). Sources:
 | S37 | Folders found from `--pack` (parents[1] == Inkling-2-Small-GGUF) and `--dspark-index` | Layout inference | DERIVED | From S7 / S8 / S9 |
 | S38 | `IK2_PACK_NEEDS` files | Pack completeness check | MAYA | The pack layout of E88 |
 | S39 | Profile copied only if its size = n_layer x n_expert x 4 (73,728) | Profile check | DERIVED | GGUF `block_count 48` x `expert_count 384` x 4 |
-| S40 | Picker text: "384 experts, 8 a token", "about {IK2_SMALL_MEMORY_GB} GB", "up to a 1M context" | Model list row | MODEL | GGUF `expert_count` / `expert_used_count` / `context_length`; the 190 is S19 |
+| S40 | Picker text: "594B, 384 experts, 8 a token", each set's download and memory, "up to a 1M context", "NVIDIA: no setup in this project" | Model list row | MODEL | GGUF `expert_count` / `expert_used_count` / `context_length`; the memory figures are S19 |
 | S41 | The setup's drafting message is DeepSeek's (no figure) | Drafting message | - | The figure is IK2_DSPARK_GB where shown |
+| S42 | `IK2_SMALL_KV` "q8" (`--kv q8`) | The global layers' cache format | MEASURED | kv8: +383 experts in VRAM (+774 with two conversations), a pass 2-7% shorter at 13K-200K, last-logit KL vs F16 at the reordering's size, retrieval at 141K 9/9 ("Setting it up"). `IK2_KV_Q8_BYTES` 16,896 a position (8 layers x K, V x 8 heads x (128 + 4)) for the context's recommendation |
+| S43 | `IK2_SMALL_PREFILL_CHUNK` 2048 | `--prefill-chunk` | MEASURED | 17.5K 1,372 -> 1,632, 38.9K 1,315 -> 1,781 tokens/s against 512; short prompts unchanged since the chunk rule (equal chunks by the new tokens, fe66bf63) |
+| S44 | `IK2_SMALL_RDNA4_ENV` FLASH 1, FLASH_TS 512, ATTN_MMA 1, DS4_IQ_TC_RM 2 - every GPU gfx12 only | The env written | MEASURED | "Setting it up"; the attention kernels are gfx12 WMMA; RDNA 3 not run |
+| S45 | `ik2_small_even_split`: n_layer / n GPUs each, two or more GPUs whose VRAM differs by 1 GB at most | The config's `"layer_split"` | MEASURED (4 GPUs) | 12,24,36 against the engine's 13/13/13/9: 38.9K prompt +7%, decode the same; 2 and 3 GPUs not measured; else the engine's split (E7) |
+| S46 | peasantsmith/Inkling-2-Small-GGUF at 929dc580 (its shards unchanged at edc8576b), four shards, 150.0 GB | Second file set | MODEL | SHA256SUMS of the download; the engine and pack tool read its gate / up apart (64c39b0d) |
+| S47 | The setup's model list: Inkling 2 Small (the default), Inkling-2-Mini's preview; the Models page lists `LISTED_FAMILIES` ("ik2") | Models offered | CHOSEN (scope) | This fork's scope (2026-12-02): the other models' setups stay, unlisted |
+| S48 | A warning outside 2-4 GPUs; a line where not every GPU is RDNA 4 | Untested PCs said | CHOSEN (scope) | Measured on four RDNA 4 GPUs only |
 
 ### Server and Models page
 
