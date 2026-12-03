@@ -2158,8 +2158,8 @@ def choose_family(a, prev: dict) -> str:
              f"Thinking Machines' Inkling 2 Small (594B, 384 experts, 8 a token) on two to four AMD GPUs (RDNA 4; "
              f"RDNA 3 untested), Linux: {sets}{here}, with the model's own DSpark "
              "drafter; the layers split across the GPUs, the experts VRAM does not hold in RAM; tool calls, "
-             "thinking, several conversations at once, up to a 1M context; text only for now (pictures are planned). NVIDIA: no setup in this "
-             "project."),
+             "thinking, several conversations at once, up to a 1M context; pictures (unsloth's mmproj of its vision "
+             "tower, read when a picture arrives). NVIDIA: no setup in this project."),
             (f"{IK2_SHOWN} (experimental)", None, ik2_about())]
     keys = (IK2_SMALL_KEY, "ik2")
     if default == "ik2" and SM.ik2_amd(prev):          # (Inkling-2-Small's config: its own row, not Inkling-2-Mini's)
@@ -10896,7 +10896,7 @@ def ik2_small_seed_profile(pack: Path) -> Path | None:
 
 
 def write_config_ik2_small(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
-                           index: Path | None, quant: str = IK2_SMALL_QUANT) -> Path:
+                           index: Path | None, quant: str = IK2_SMALL_QUANT, vision: dict | None = None) -> Path:
     """maya-inkling-2-small-hip.json (peasantsmith's set: maya-inkling-2-small-iq2_xxs-mix-hip.json) and its start
     script.  The engine settings the setup chooses (measured on 4x R9700: docs/INKLING2_AMD.md, "Setting it up"): the
     context, the global layers' 8-bit cache (--kv q8: IK2_SMALL_KV), 2048-token prompt chunks
@@ -10947,7 +10947,8 @@ def write_config_ik2_small(a, pc: dict, meta: dict, pack: Path, ctx: int, models
     cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": IK2_SMALL_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]], "backend": "hip",
            "sampling": sampling, "reasoning_effort": effort,
-           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
+           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
+           **({"vision": vision} if vision else {})}   # (pictures: step 7's encoder, when it was set up)
     if old.get("layer_split") and len(str(old["layer_split"]).split(",")) == len(pc["gpus"]) - 1:
         cfg["layer_split"] = old["layer_split"]        # (set by hand, or by a setup before, for as many GPUs: kept)
         kept.append(f"layer split {old['layer_split']}")
@@ -11102,11 +11103,13 @@ def set_up_ik2_small(a, prev: dict) -> Path | None:
     if ik2_small_seed_profile(pack):
         ok("expert profile: the pack starts from Inkling 2's shipped one (the most routed experts placed in VRAM at "
            "the load); the engine adds what this PC routes to it")
-    step(7, "images")                                  # 7
-    ok(f"{IK2_SMALL_SHOWN} on this engine: text only for now - no pictures (planned); tool calls and thinking work")
+    # 7: pictures - unsloth's mmproj at the top of the set's repo folder (Inkling-2-Small-GGUF; a set in a folder of
+    # its own choosing: beside it), the same file for either set
+    vd = d.parent if d.parent.name == IK2_GGUF_DIR else d
+    vision = ik2_vision_step(a, pc, meta, llama, vd, IK2_SMALL_MANIFEST, IK2_SMALL_SHOWN)
     if index is None:
         ok("drafting: none - no DSpark drafter (a setup again downloads and converts it)")
-    cfg_path = write_config_ik2_small(a, pc, meta, pack, ctx, models, d, index, quant)   # 8
+    cfg_path = write_config_ik2_small(a, pc, meta, pack, ctx, models, d, index, quant, vision)   # 8
     if CDS.has_drafter(read_json(cfg_path)):           # 9 (drafting on - measured on RDNA 4; --drafting measure | off)
         how = drafting_choice(a, "The DSpark drafter", "10-30") if getattr(a, "drafting", None) else "on"
         if how != "measure":
@@ -11635,32 +11638,37 @@ def ik2_tokenizer_step(a, d: Path, gguf: Path) -> Path:
     return out / "tokenizer"
 
 
-def ik2_vision_model() -> dict | None:
+def ik2_vision_model(manifest: Path = IK2_MANIFEST, shown: str = IK2_SHOWN) -> dict | None:
     """The model's vision tower as offer_download's form (tools/ik2/download.json's "vision": unsloth's mmproj of
-    Inkling-2-Mini's tower, from the GGUF's repo and revision), or None when the manifest names none."""
-    man = read_json(IK2_MANIFEST).get("vision") or {}
+    Inkling-2-Mini's tower, from the GGUF's repo and revision; download-small.json's: Inkling 2 Small's, from the
+    revision its UD-Q2_K_XL set is pinned at - peasantsmith's set takes the same file, its tower's weights are the
+    same), or None when the manifest names none."""
+    man = read_json(manifest).get("vision") or {}
     if not man.get("files") or not man.get("repo") or not man.get("revision"):
         return None
-    return {"about": f"{IK2_SHOWN}'s vision tower (it lets the model read pictures): unsloth's mmproj of the model's "
-                     "own tower (BF16)", "format": "mmproj",
+    kind = "BF16" if any("BF16" in k for k in man["files"]) else "F16" if any("F16" in k for k in man["files"]) else ""
+    return {"about": f"{shown}'s vision tower (it lets the model read pictures): unsloth's mmproj of the model's "
+                     f"own tower{f' ({kind})' if kind else ''}", "format": "mmproj",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
 
 
-def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path) -> dict | None:
+def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, manifest: Path = IK2_MANIFEST,
+                    shown: str = IK2_SHOWN) -> dict | None:
     """Step 7: the config's "vision" entry - maya-vision with the model's mmproj (beside the GGUF, in d) - or None
     (text only, said why).  No text model in it: the pinned llama.cpp does not open Inkling's GGUF, and maya-vision
     needs none for its pictures (the server writes the template's markers).  The server starts the encoder only while
     a request's pictures are encoded, on the GPU where its free VRAM holds it, else on the CPU; the engine puts the
-    rows in place of the image tokens (GENI requests)."""
+    rows in place of the image tokens (GENI requests).  Inkling 2 Small (manifest download-small.json): the same, its
+    mmproj at the top of its repo's folder (d: Inkling-2-Small-GGUF), maya-ik2's HIP build reading the rows."""
     step(7, "images (the vision encoder)")
     if a.no_vision:
         ok("skipped (--no-vision): the model reads text only")
         return None
-    m = ik2_vision_model()
+    m = ik2_vision_model(manifest, shown)
     if m is None:
-        warn(f"{IK2_MANIFEST} names no vision tower: the model reads text only")
+        warn(f"{manifest} names no vision tower: the model reads text only")
         return None
     files = [d / n for n in m["files"]]
     if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", d, files, m):

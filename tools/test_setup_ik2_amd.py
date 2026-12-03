@@ -13,6 +13,7 @@ list.  No GPU, no network: the speed calibration's engine runs are stubbed.
 """
 from pathlib import Path
 import contextlib
+import hashlib
 import io
 import json
 import re
@@ -58,7 +59,8 @@ class Layout:
     """A models folder in a temporary directory, as the setup leaves it, with a small manifest of its own: the set's
     two shards, the drafter's files and (index) its converted index, (pack) a pack built by hand."""
 
-    def __init__(self, t: Path, files: bool = True, index: bool = True, pack: bool = False, drafter: bool = True):
+    def __init__(self, t: Path, files: bool = True, index: bool = True, pack: bool = False, drafter: bool = True,
+                 vision: bool | None = None):
         self.models = t / "models"
         self.d = self.models / maya.IK2_GGUF_DIR / "UD-Q2_K_XL"
         self.mtp = self.models / maya.IK2_MTP_DIR
@@ -70,6 +72,16 @@ class Layout:
                                                  "files": {n: [b, "a" * 64] for n, b in shards.items()}}},
                    drafter=dict(TABLE["drafter"], files={"mtp.safetensors": [100, "b" * 64],
                                                          "config.json": [10, "c" * 64]}))
+        # vision None: no "vision" in the manifest (the setup reads text only, as before pictures); False: named, the
+        # file not there; True: named and there (a small stand-in with its own sha256, beside the set's folder)
+        self.mmproj = self.d.parent / "mmproj-F16.gguf"
+        if vision is None:
+            man.pop("vision", None)
+        else:
+            body = b"GGUF" + b"\0" * 60
+            man["vision"] = dict(TABLE["vision"], files={self.mmproj.name: [len(body), hashlib.sha256(body).hexdigest()]})
+            if vision:
+                self.mmproj.write_bytes(body)
         self.manifest = t / "download.json"
         self.manifest.write_text(json.dumps(man), encoding="utf-8")
         self.shards = [self.d / n for n in shards]
@@ -724,6 +736,30 @@ class SetUp(unittest.TestCase):
         path, out = self.run_setup(lay, args(model=maya.IK2_SMALL, models_dir=str(lay.models), drafting="measure"))
         self.assertEqual(len(self.calibrated), 1)
         self.assertEqual(maya.flag_value(self.calibrated[0]["args"], "--dspark"), "on")
+
+    def test_pictures(self):
+        """Step 7 with the manifest's mmproj (unsloth's, beside the set's folder): there - the config's "vision" names
+        it with maya-vision on the GPU, nothing downloaded; --no-vision - none; not there and not downloaded - none,
+        and the setup goes on (text only)."""
+        lay = Layout(Path(self.t.name), pack=True, vision=True)
+        with patch.object(maya, "vision_encoder_ready", lambda *x: True):
+            path, out = self.run_setup(lay, args(model=maya.IK2_SMALL, models_dir=str(lay.models)))
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["vision"], {"exe": str(maya.VEXE), "mmproj": str(lay.mmproj), "gpu": True})
+            self.assertIn("pictures: ON", out)
+            path, out = self.run_setup(lay, args(model=maya.IK2_SMALL, models_dir=str(lay.models), no_vision=True))
+            self.assertNotIn("vision", json.loads(path.read_text(encoding="utf-8")))
+            lay.mmproj.unlink()
+            with patch.object(maya, "offer_download", return_value=False) as dl, quiet():
+                self.calibrated = []
+                with patch.object(maya, "IK2_SMALL_MANIFEST", lay.manifest), \
+                        patch.object(maya, "mem_gb", lambda: (125.0, 60.0)), \
+                        patch.object(maya, "rotational", lambda p: False), \
+                        patch.object(maya, "speed_calibration", lambda p, why="": True):
+                    path = maya.set_up(args(model=maya.IK2_SMALL, models_dir=str(lay.models)), {})
+            self.assertEqual([c.args[1] for c in dl.call_args_list], ["the vision tower"])
+            self.assertEqual(dl.call_args.args[2], lay.d.parent)
+            self.assertNotIn("vision", json.loads(path.read_text(encoding="utf-8")))
 
     def test_nothing_downloaded(self):
         lay = Layout(Path(self.t.name), files=False)

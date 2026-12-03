@@ -75,7 +75,7 @@ def _note(fam: str, key: str, backend: str) -> str:
     if key in GATED:
         out.append("gated repo: needs your Hugging Face token (HF_TOKEN or `hf auth login`)")
     if fam == "ik2":
-        out.append("text only for now (pictures are planned); with the model's DSpark drafter" if key in Q.IK2_SMALL_QUANTS else
+        out.append("pictures with unsloth's mmproj of its vision tower; with the model's DSpark drafter" if key in Q.IK2_SMALL_QUANTS else
                    "experimental preview: one NVIDIA GPU with 24 GB or more, Linux; text only")
     return "; ".join(out)
 

@@ -72,5 +72,17 @@
     "58211cb34baf5e71ef4cc12c2f17466775a0bfb2c23d5abae9ecc3bd44f770fb"
    ]
   }
+ },
+ "vision": {
+  "_": "The pictures: unsloth's mmproj of the model's vision tower (llama.cpp's inkling2v projector, F16), from the repo and revision of the UD-Q2_K_XL set, at the top of the Inkling-2-Small-GGUF folder, read by maya-vision (tools/vision/inkling2v_patch.py) when a picture arrives; not with --no-vision. peasantsmith's set takes the same file: its own mmproj-Inkling-2-Small-F16.gguf has the same weights (419 of 422 tensors byte for byte, the other 3 the same bytes under the older conversion's names) but the older layout (projector inkling2, CLIP's mean and std), which maya-vision does not read.",
+  "repo": "unsloth/Inkling-2-Small-GGUF",
+  "revision": "3428220b50899e44a7f484c0d8a997e7ac2e9515",
+  "folder": "",
+  "files": {
+   "mmproj-F16.gguf": [
+    658223328,
+    "f7f518e8ebe3b2c1fdd7109a22f9cda302cbe429c024ba5850647605438116dc"
+   ]
+  }
  }
 }

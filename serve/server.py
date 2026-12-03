@@ -63,7 +63,7 @@ from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("m
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
-INKLING_AMD_TEXT_ONLY = "Inkling 2 Small on AMD"          # (maya-ik2's AMD build: text only, no image rows yet)
+INKLING_AMD_TEXT_ONLY = "Inkling 2 Small on AMD"          # (maya-ik2's AMD build without its image encoder: text only)
 HY4_LANE_FILE = ROOT / "data" / "hy4-cpu-lane.txt"        # (maya-hy4's 4-bit copies' verdict on this PC: child_env)
 HY4_ROUTE_FILE = ROOT / "data" / "hy4-prompt-route.txt"   # (... its prompt route's rates measured on this PC: child_env)
 HY4_DRAFT_FILE = ROOT / "data" / "hy4-drafting.txt"       # (... and its drafting, --drafting auto: child_env)
@@ -121,6 +121,11 @@ def hy4_measure_ids(cfg: dict) -> Path | None:
 
 # (... and what stands for a picture in a tool result then: the agent's turn goes on)
 HY4_PICTURE_NOTE = "[a picture was here; pictures are off on this server, so it was not read]"
+
+
+def ik2_amd_cfg(cfg: dict) -> bool:
+    """Whether a config runs maya-ik2's AMD build (Inkling 2 Small on AMD: serve/models.py's ik2_amd)."""
+    return models.family(cfg) == "ik2" and models.ik2_amd(cfg)
 
 
 def ik2_hip(engine) -> bool:
@@ -2013,6 +2018,8 @@ class Vision:
         # on demand without lending (Inkling 2: maya-ik2 lends no memory): a callable, True when the GPU's free memory
         # holds the encoder now - it then starts there, else on the CPU (no GPU visible, `cpu_threads`); ends after
         self.room = None
+        self.cpu_fallback = False         # (lending: a VLEND refused reads the pictures on the CPU - maya-ik2's AMD build)
+        self.lent = False                 # (the engine's VRAM lent for the encoder running now)
         self.cpu_threads = 0
         self.on_gpu = None                # (where the last on-demand start ran: True GPU, False CPU)
         self.owed = False                 # the engine's memory is not back yet (a reclaim that kept failing)
@@ -2022,17 +2029,29 @@ class Vision:
             self._start()
 
     def _start(self):
+        args, env = self.args, self.env
+        self.lent = False
         if self.lend is not None:
             self.settle()
-            self.lend()
-        args, env = self.args, self.env
-        if self.room is not None:
-            self.on_gpu = bool(self.room())
+            try:
+                self.lend()
+                self.lent = True
+            except ValueError as e:
+                if not self.cpu_fallback:
+                    raise
+                # (maya-ik2's AMD build: the room could not be lent - the encoder reads this request's pictures on
+                #  the CPU instead)
+                print(f"[maya] images: the engine did not lend the encoder its VRAM ({e}): reading the pictures on "
+                      "the CPU", flush=True)
+        if self.room is not None or (self.lend is not None and self.cpu_fallback):
+            self.on_gpu = bool(self.room()) if self.room is not None else self.lent
             print(f"[maya] images: reading the pictures on the {'GPU' if self.on_gpu else 'CPU'}", flush=True)
             if not self.on_gpu:
                 args = [x for x in args if x != "--gpu"] + \
                     (["--threads", str(self.cpu_threads)] if self.cpu_threads and "--threads" not in args else [])
-                env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
+                # (no GPU at all: HIP reads HIP_VISIBLE_DEVICES before CUDA_VISIBLE_DEVICES - the AMD builds' encoder
+                #  else opens a context on the card the engine has filled)
+                env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="")
         try:
             self.proc = subprocess.Popen(args + (["--no-warmup"] if self.lend is not None or self.room is not None
                                                  else []),
@@ -2056,7 +2075,8 @@ class Vision:
                 self.proc.kill()
                 self.proc.wait()
             self.proc = None
-        if self.reclaim is not None:
+        if self.reclaim is not None and getattr(self, "lent", True):
+            self.lent = False
             self.owed = True
             for _ in range(40):          # the driver frees an ended process's memory within moments
                 if self.settle():
@@ -2243,6 +2263,36 @@ def gpu_free_bytes(gpu: int) -> int | None:
         return int(r.stdout.strip().splitlines()[0]) << 20 if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         return None
+
+
+def amd_gpu_free_bytes(gpu: int, sysfs: str | None = None, meminfo: str = "/proc/meminfo") -> int | None:
+    """The free memory of AMD GPU `gpu` (HIP's numbering, Linux) now: its VRAM's, as the amdgpu driver says
+    (mem_info_vram_total / _used); on an APU whose memory is the RAM (a carve-out under 8 GiB beside a GTT larger than
+    it: Strix / Gorgon Halo) what MemAvailable leaves beyond the max(8 GiB, 10% of the RAM) the engines keep free.
+    None when it does not read.  (Upstream Project Maya's, v1.1.92: maya-ik2's on-demand encoder on AMD.)"""
+    from serve import telemetry   # (its KFD -> render node numbering, as the Monitor reads the cards)
+
+    def num(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+    dev = telemetry.amd_device_dir(gpu, sysfs)
+    if not dev:
+        return None
+    total, used = num(os.path.join(dev, "mem_info_vram_total")), num(os.path.join(dev, "mem_info_vram_used"))
+    gtt = num(os.path.join(dev, "mem_info_gtt_total"))
+    if total is not None and total < (8 << 30) and gtt is not None and gtt > total:
+        try:
+            with open(meminfo, encoding="utf-8") as f:
+                kb = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in f if ":" in line)
+                      if k in ("MemTotal", "MemAvailable")}
+            margin = max(8 << 30, kb["MemTotal"] * 1024 // 10)
+            return max(0, kb["MemAvailable"] * 1024 - margin)
+        except (OSError, ValueError, KeyError):
+            return None
+    return total - used if total is not None and used is not None else None
 
 
 def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple[int, int] | None:
@@ -3205,13 +3255,14 @@ class Service:
         """GLM-5.3 (glm-dsa) has no vision tower at all: its name for the words of the attachments and the page ("...
         reads text only"); None for every other model (images there are a setup's or a setting's choice).  Hy4-Flash
         the same while its engine has no vision tower loaded (--vision off, a pack without one, or a card with no room
-        for a picture beside the model), and Inkling-2-Small on maya-ik2's AMD build (no image rows there yet)."""
+        for a picture beside the model), and Inkling-2-Small on maya-ik2's AMD build without its image encoder (a config
+        with no "vision" entry, or Images off)."""
         tpl = getattr(self, "template", None)
         if getattr(self, "vision", None) is None and getattr(tpl, "hy4", False):
             return HY4_TEXT_ONLY
         if getattr(self, "vision", None) is None and getattr(tpl, "inkling", False) and \
                 ik2_hip(getattr(self, "engine", None)):
-            return INKLING_AMD_TEXT_ONLY                # (maya-ik2's AMD build: no pictures there yet)
+            return INKLING_AMD_TEXT_ONLY                # (maya-ik2's AMD build with no image encoder set up)
         if getattr(self, "vision", None) is None and getattr(tpl, "glm_dsa", False) and not reads_images(tpl.source):
             return glm_dsa_product.LABEL
         return None
@@ -4019,10 +4070,6 @@ class Service:
                                  "the card has room for a picture beside the model), so it cannot read images or "
                                  "videos: send the request without them (describe the picture in text instead)")
             inkling = getattr(self.template, "inkling", False)
-            if self.vision is None and inkling and ik2_hip(self.engine):
-                # Inkling-2-Small on maya-ik2's AMD build: no pictures there yet (it reads no image rows)
-                raise ValueError(f"{INKLING_AMD_TEXT_ONLY} reads text only for now, so it cannot read images or "
-                                 "videos: send the request without them (describe the picture in text instead)")
             if self.vision is None and inkling:
                 # Inkling 2: maya-ik2 has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
                 # the config the image encoder (maya-vision and unsloth's mmproj) reads the pictures
@@ -7754,6 +7801,9 @@ def main() -> int:
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+        elif vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") == "hip" and ik2_amd_cfg(cfg):
+            # (maya-ik2's AMD build lends the encoder room on its first GPU: the encoder there alone)
+            venv["HIP_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])
         # the GLM engine lends the encoder the tail of its expert cache while it encodes, sized by what the encoder
         # measured on this GPU ("resident": true keeps the encoder running beside the model, holding its VRAM)
         # (Metal: one memory shared with the engine, which answers ERR to VLEND / VRECLAIM: the encoder stays resident)
@@ -7768,8 +7818,12 @@ def main() -> int:
                 vcfg, on_demand = dict(vcfg, gpu=False), False
             else:
                 vcfg = dict(vcfg, max_tokens=fp[0])
-                if models.family(cfg) != "ik2":   # (maya-ik2 lends no memory: the encoder takes what is free)
+                if models.family(cfg) != "ik2":   # (Inkling-2-Mini's maya-ik2 lends no memory: the encoder takes what is free)
                     engine_env = dict(env, MAYA_GLM_VISION_LEND_MB=str((fp[1] >> 20) + 1))
+                elif ik2_amd_cfg(cfg):
+                    # (maya-ik2's AMD build lends it the VRAM experts of its first GPU's last layer(s) while a request's
+                    #  pictures are encoded: copied to RAM, the room freed, then copied back - VLEND / VRECLAIM)
+                    engine_env = dict(env, IK2_HIP_VISION_LEND_MB=str((fp[1] >> 20) + 1))
                 print(f"[maya] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to {fp[0]} "
                       "image tokens", flush=True)
         if vcfg and not on_demand:
@@ -7832,6 +7886,9 @@ def main() -> int:
                 vision = Vision(vcfg, log=vlog, env=venv, start=False)
                 vision.lend = lambda: engine.command("VLEND", "VLENT")
                 vision.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
+                if ik2_amd_cfg(cfg):
+                    vision.cpu_fallback = True
+                    vision.cpu_threads = max(1, (os.cpu_count() or 2) // 2)
                 print(f"[maya] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
                       "the model lends it", flush=True)
             elif models.family(cfg) == "ik2":
@@ -7839,10 +7896,11 @@ def main() -> int:
                 # a picture arrives - on the GPU when its free memory then holds what the encoder measured, else on
                 # the CPU - and ends once the request's pictures are read
                 need, gi = fp[1], (gpu_list(cfg) or [0])[0]
+                free_of = amd_gpu_free_bytes if cfg.get("backend") == "hip" else gpu_free_bytes   # (AMD: sysfs)
                 vision = Vision(vcfg, log=vlog, env=venv, start=False)
-                vision.room = lambda: (gpu_free_bytes(gi) or 0) >= need
+                vision.room = lambda: (free_of(gi) or 0) >= need
                 vision.cpu_threads = max(1, (os.cpu_count() or 2) // 2)
-                free = gpu_free_bytes(gi)
+                free = free_of(gi)
                 print(f"[maya] images: the vision encoder starts when a picture arrives - on GPU {gi} while "
                       f"{need / 2**30:.2f} GB of it is free ({(free or 0) / 2**30:.2f} GB now), else on the CPU; "
                       "no VRAM kept for it", flush=True)

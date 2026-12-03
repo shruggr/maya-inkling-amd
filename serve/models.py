@@ -471,9 +471,12 @@ def _choices(cfg: dict) -> dict:
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
         return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
-    if family(cfg) == "ik2" and ik2_amd(cfg):          # (Inkling-2-Small on AMD: text only; maya-ik2 drafts with DSpark)
-        return {"draft": ["dspark", "none"] if ik2_drafter(cfg) is not None else ["none"], "images": False,
-                "text_only": True, "drafting": True}   # ("drafting": the engine has the switch)
+    if family(cfg) == "ik2" and ik2_amd(cfg):
+        # (Inkling-2-Small on AMD: maya-ik2 drafts with DSpark; images: the setup's maya-vision entry, on or kept off -
+        #  as Inkling-2-Mini's; a config without one reads text only)
+        images = bool(cfg.get("vision") or cfg.get("vision_off"))
+        return {"draft": ["dspark", "none"] if ik2_drafter(cfg) is not None else ["none"], "images": images,
+                **({} if images else {"text_only": True}), "drafting": True}   # ("drafting": the engine has the switch)
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off; no drafting)
         return {"draft": ["none"], "images": bool(cfg.get("vision") or cfg.get("vision_off")),
                 "kv": list(IK2F.KV_BYTES)}
@@ -508,11 +511,11 @@ def settings_of(cfg: dict) -> dict:
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--chunk")),
                    cache_gb=_float(flag(args, "--cache-gb")), dspark_conf=_float(flag(args, "--dspark-conf")))
         return out
-    if family(cfg) == "ik2" and ik2_amd(cfg):          # (Inkling-2-Small on AMD: text only; empty: the engine's own)
+    if family(cfg) == "ik2" and ik2_amd(cfg):          # (Inkling-2-Small on AMD; empty: the engine's own)
         # (maya-ik2 on AMD drafts unless --dspark off / none, as maya-ds4, from the index --dspark-index names - none
         #  named: no drafts)
         dspark, index = flag(args, "--dspark", "on"), flag(args, "--dspark-index")
-        out.update(images=False, draft="dspark" if dspark not in ("off", "none") and index and
+        out.update(images=bool(cfg.get("vision")), draft="dspark" if dspark not in ("off", "none") and index and
                    (Path(index) / "dspark.txt").is_file() else "none",
                    reserve_mib=_int(flag(args, "--reserve-mib")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")), dspark_cum=_float(flag(args, "--dspark-cum")),
@@ -693,8 +696,6 @@ def apply(cfg: dict, settings: dict) -> dict:
 
     reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") \
         if fam not in ("minimax", "hy4", "ik2") or ik2_amd(cfg) else None
-    if fam == "ik2" and ik2_amd(cfg) and s.get("images"):
-        raise ValueError("Images: Inkling 2 Small on AMD reads text only for now")
     if fam == "qwen":
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"
@@ -758,6 +759,13 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
         cum = _dec(s, "dspark_cum", 0, 1, "Draft confidence")
         args = set_flag(args, "--dspark-cum", f"{cum:g}") if cum is not None else drop_flag(args, "--dspark-cum")
+        # (Images: the setup's maya-vision entry, switched as Inkling-2-Mini's - off keeps it as "vision_off")
+        if s.get("images") and not out.get("vision"):
+            if not out.get("vision_off"):
+                raise ValueError("Images: this model was set up without its image encoder (the setup adds it)")
+            out["vision"] = out.pop("vision_off")
+        elif not s.get("images") and out.get("vision"):
+            out["vision_off"] = out.pop("vision")       # (kept, so Images can be switched on again)
     elif fam == "hy4":
         # (maya-hy4: --max-context above, the GPUs, drafting, tensor parallel, the VRAM kept free, the prompt chunk and
         #  the CPU lane's threads - empty: the engine's own.  --gpus counts the cards the config picks, in their order:
