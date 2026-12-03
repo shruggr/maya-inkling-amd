@@ -11,7 +11,8 @@ dashboard (chat, Models page, Monitor) and setup are kept as they are; the setup
 - **Inkling 2 Small on AMD** (this project's engine): 2-4 AMD GPUs, RDNA 4 (RDNA 3 untested), Linux. The layers are
   split across the GPUs; the experts used most stay in VRAM, the rest are computed on the CPU from RAM. With the
   model's own DSpark drafter, tool calls, thinking, several conversations at once, up to a 1M context.
-  **Text only for now:** pictures are planned, not supported yet (the setup downloads no picture encoder for it).
+  **Reads pictures** (charts, photos, screenshots): unsloth's picture encoder of the model, started only when a
+  picture arrives, on the first GPU in room the engine lends it for the moment (text alone keeps every expert in VRAM).
 - **Inkling 2 Mini**: upstream Maya's experimental preview, as it was in Maya 1.1.72 (one NVIDIA GPU with 24 GB or
   more, Linux). Not changed or tested here.
 
@@ -95,7 +96,9 @@ What the setup does (it shows each download and asks first):
 2. installs its Python packages into `.venv` and gets llama.cpp's source at a pinned commit;
 3. builds the engine, `maya-ik2` (a few minutes);
 4. downloads the model's GGUF files from Hugging Face at a pinned revision (resumable; each file's size and sha256
-   checked) and the model's DSpark drafter (`mtp.safetensors`, 3.4 GB, from Thinking Machines' repo);
+   checked), the model's DSpark drafter (`mtp.safetensors`, 3.4 GB, from Thinking Machines' repo) and the picture
+   encoder (unsloth's `mmproj-F16.gguf`, 0.66 GB, beside the GGUF's folder; `--no-vision`: text only), and builds
+   `maya-vision`, the encoder's program;
 5. converts the drafter to the engine's Q8_0 copy (about a minute) and builds the engine's index of the model files
    (the weights stay where they are);
 6. writes `maya-inkling-2-small-hip.json` and starts the server. Open `http://127.0.0.1:8080`.
@@ -119,14 +122,18 @@ what you changed by hand. Details: [docs/INKLING2_AMD.md](docs/INKLING2_AMD.md#s
 
 ## What is tested and what is not
 
-- **Tested** on the PC above: the engine against llama.cpp (`--parity`), the setup end to end from files already on
-  the disk with both files, the server with a question it thinks about, a tool call and its result, and Maya's own
-  server and installer tests.
+- **Tested** on the PC above: the engine against llama.cpp (`--parity`; after a picture: the last position's logits
+  and answer), the setup end to end from files already on the disk with both files, the server with a question it
+  thinks about, a tool call and its result, pictures (below), and Maya's own server and installer tests.
 - **Not tested:** RDNA 3; two or three GPUs; GPUs of different sizes; NVIDIA (this project has no setup for Inkling 2
   Small there); Windows (the setup refuses); the setup's download of the files
-  (the files were already here); the speed calibration (`--drafting measure`).
-- **Not supported yet:** pictures with Inkling 2 Small - text only for now; pictures are planned. (Inkling 2 Mini's
-  pictures, on upstream's engine, are as they were.)
+  (the files were already here; the picture encoder's file too); the speed calibration (`--drafting measure`).
+- **Pictures** (tested here: charts, photos, a screenshot with text, two pictures in one message, two conversations
+  with pictures at once; the encoder's rows against llama.cpp's): the server runs the encoder only while a request's
+  new pictures are read. The engine lends it room on GPU 0 for that moment - about 1.7 GB of that GPU's experts go to
+  RAM and come back after (about 0.5 s in all) - so a text-only conversation keeps all its experts in VRAM; a new
+  picture's first token comes about 1 s later than a picture seen before. When the room can't be lent the encoder
+  runs on the CPU. Details: [docs/INKLING2_AMD.md](docs/INKLING2_AMD.md#pictures-2026-12-02).
 
 ## Credits
 

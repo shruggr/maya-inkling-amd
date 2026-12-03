@@ -135,7 +135,8 @@ request: free VRAM, the engine's own, the rest); the measured values' overrides 
 - **Decode target: >= 25 tok/s** (stretch 35) on this PC, prompts >= 300 tok/s. Ceiling estimate: ~5.3 GB of dense
   weights + ~4.1 GB of experts read per token; layer split over 4 cards at ~600 GB/s -> ~60 tok/s if every pick were
   in VRAM.
-- Not in the first version: vision (mmproj), tensor parallel. The drafter came later (INKLING2_DSPARK.md).
+- Not in the first version: vision (mmproj), tensor parallel. The drafter came later (INKLING2_DSPARK.md), pictures
+  later still ("Pictures" below).
 
 ## The files
 
@@ -359,7 +360,7 @@ By hand, the same steps:
   (`<|message_tool|>NAME`, by its place after the assistant's calls: the server's messages carry no call ids);
   `<|message_user|>` / `<|message_system|>` / `<|message_tool|>` as stops beside the end of sampling and
   `<|endoftext|>`; the loop guard's view of a call (`<|content_invoke_tool_json|>` .. `<|end_message|>`) and the
-  prompts it continues with; a tool result's picture as a text note (a user's picture is a plain 400: text only).
+  prompts it continues with; a tool result's picture as a text note (a user's pictures: "Pictures" below).
 
 The line protocol (maya-hy4's, `src/hy4/hy4_main.cpp`'s `serve`):
 
@@ -369,7 +370,10 @@ The line protocol (maya-hy4's, `src/hy4/hy4_main.cpp`'s `serve`):
 - The server sends `GEN <max_new> [key=value ...] <id,id,...>`, the whole prompt each time (the engine reuses the
   prefix it holds). Keys: `temperature` (absent or 0: greedy), `top_p`, `top_k`, `min_p`, `seed`, `penalty_*`,
   `logit_bias=<id>:<v>,...` (the server's `ignore_eos` is a bias on the stop ids); for the drafter `spec=0|1` and
-  `dspark_cum=F` / `spec_cum=F`. Unknown keys are ignored. `STOP`, `WRAP`, `QUIT`. No `GENI` (text only).
+  `dspark_cum=F` / `spec_cum=F`. Unknown keys are ignored. `STOP`, `WRAP`, `QUIT`.
+- `GENI <max_new> [key=value ...] <pictures file> <id,id,...>`: a GEN whose prompt holds pictures (maya-vision's
+  rows, "Pictures" below); `VLEND` / `VRECLAIM` lend the encoder room on GPU 0 and take it back (`VLENT <bytes>`,
+  `VRECLAIMED`, or `ERR <why>`). With the room set aside at the start, `INFO` says `vision_lend=<bytes> vision_gpu=0`.
 - The engine answers `PP <read> <total> <ms> <tok_s> <reused>` while it reads the prompt, `T <id>` a token (a round
   with drafts gives several at once), `STAT ...` now and then (with the drafter `draft_rounds= draft_ms= verify_ms=
   drafts= draft_acc= draft_off=`, maya-ds4's names), and ends with `DONE <generated> <prompt_tokens> <prompt_ms>
@@ -405,9 +409,9 @@ Small's row then asks which file set. Each set has its own config (`maya-inkling
 `maya-inkling-2-small-iq2_xxs-mix-hip.json`) and its folder under `<models>/Inkling-2-Small-GGUF/` (`UD-Q2_K_XL`,
 `IQ2_XXS-mix`); the drafter (`<models>/Inkling-2-Small-MTP`) serves both. Files already there and whole (by size) are
 used as they are; the drafter's conversion took about a minute, the pack a few seconds.
-Text only for now: the engine has no picture path (no `GENI`), the server lists the model as text only and the setup
-downloads no picture encoder for Inkling 2 Small; pictures are planned. Inkling 2 Mini's pictures (upstream's engine)
-are as they were.
+Pictures: the setup downloads unsloth's `mmproj-F16.gguf` (658,223,328 B, sha256 pinned, from the revision the
+UD-Q2_K_XL set is pinned at) into `<models>/Inkling-2-Small-GGUF/` - both file sets use it - builds `maya-vision` and
+writes the config's `"vision"` block (`--no-vision`: none, text only). "Pictures" below.
 
 What the setup writes, measured on 4x Radeon AI PRO R9700 (RDNA 4), 2026-11-24 .. 12-02 (rows S42 - S48 below):
 `--kv q8` (the global layers' cache in 8 bits: half its VRAM, +383 experts in VRAM with one conversation, +774 with
@@ -630,6 +634,72 @@ step (64.6 tok/s in all) - MULTI OK.
 
 What remains against maya-ds4's: it reads a long prompt a piece a turn while the others write, and drafts beside
 several requests (its multi windows); here a prompt is read whole when its turn comes, and only a request alone drafts.
+
+## Pictures (2026-12-02)
+
+The server's picture path, as Inkling 2 Mini's on upstream's engine: `maya-vision` (llama.cpp's mtmd, this repo's
+`tools/vision`) reads a request's new pictures with unsloth's `mmproj-F16.gguf` of the model's vision tower (projector
+`inkling2v`), writes their rows (SVE1: `[n][4608]` F32) to a file, and the server sends `GENI <max_new> [keys]
+<file> <ids>`; the template's `<|content_image|>`, one `<|unused_200054|>` (200054, `--image-token`) a row, then
+`<|end_message|>`. A picture seen before is not read again (the server keeps its rows).
+
+**In the engine** (`ik2_hip_main.cpp`, `ik2_hip_model.cu`):
+
+- The rows go in place of their image tokens' embeddings after the embedding's norm (the model reads them as they are,
+  as llama.cpp's `inkling2` graph does), on every path that embeds: a prompt's chunks (`stage`), the token-by-token
+  path (`step`) and the decode window (`enqueue_win`). Positions stay 1-D and the attention causal at the pictures (as
+  llama.cpp: Inkling 2 is not in its non-causal list).
+- Each position has a signature (upstream's: FNV-1a over its row, 0 for a text token). Prefix reuse, rewinds, the
+  saved positions, the identical-prompt shortcut and, with `--parallel`, the choice of a conversation's slot compare
+  ids and signatures, so a different picture at the same place is different text: read again from there.
+- The DSpark drafter needs nothing at a picture's positions: it reads the target's taps, not embeddings.
+- A GEN without pictures takes the same path as before: its prompt hashes (`IK2_HIP_PROMPT_HASH=1`) and answers are
+  the old engine's (measured below).
+
+**Where the encoder runs.** The engine leaves only `--reserve-mib` (600 MiB) free on each card, and the encoder needs
+1.70 GB at up to 4,096 image tokens (`maya-vision --measure`, once, kept in `vision-memory.json`). So the engine lends it
+room for the moment it reads:
+
+- At its start the server sets `IK2_HIP_VISION_LEND_MB` (the measured need + 1 MiB); the engine gives GPU 0's last
+  layer(s) whose VRAM experts add up to that an allocation of their own (on this PC layer 11: 1,761 MiB) and says
+  `INFO vision_lend=<bytes> vision_gpu=0`. Cost when no picture comes: the one allocation's rounding, 1 expert of
+  GPU 0's 2,656 in VRAM (2,655).
+- `VLEND`: the expert cache's moves in flight finish (none start while lent), those bytes are copied to pinned RAM and
+  the allocation freed (`VLENT <bytes>`). The server then starts `maya-vision` on that GPU alone
+  (`HIP_VISIBLE_DEVICES`), reads the pictures, stops it, and sends `VRECLAIM`: the bytes back into a new allocation,
+  the pinned RAM freed (`VRECLAIMED`). The engine is idle meanwhile (the server encodes between requests, every
+  conversation's place held); a GEN that arrives while lent takes the room back first (retrying up to 30 s).
+- The server's free-memory check on AMD reads the amdgpu driver (`mem_info_vram_total` / `_used`, the card by HIP's
+  number through KFD's topology: `amd_gpu_free_bytes`), not nvidia-smi.
+- When the room can't be lent (`ERR` to `VLEND`) the server reads the pictures on the CPU instead.
+
+**Measured** on 4x R9700 (2026-12-02; test servers from the setup's config with a frozen expert profile; temperature
+0):
+
+- Answers: a bar chart (the highest quarter and its units), a second chart of the same size with other numbers (read
+  again, not reused), a mountain photo, a coffee plant (its cherries), a terminal screenshot (the error, its line and
+  the commit hash, every line of it transcribed), two pictures in one message, a text turn after a picture (answered
+  from it), two conversations with pictures at once - right with 1 and 2 conversations, the expert cache on and off,
+  the encoder on the GPU and on the CPU.
+- The encoder's rows against llama.cpp's (master b94959a64, mtmd, the same mmproj and picture, CPU): cosine >=
+  0.999985 a row, relative L2 0.10%. The answer after a picture against llama.cpp (the same prompt ids ending in the
+  model's turn header; llama.cpp with `--no-mmap`, 22 layers' experts in RAM): the last position's KL 0.0000 (chart)
+  and 0.0001 (screenshot), the top token the same, the chart's answer token for token; text alone, for scale, 0.0007.
+  maya-vision's rows in place of llama.cpp's: the same KL, the chart's sentence one comma apart.
+- Text alone with pictures on, against the engine before them (1 conversation, expert cache off): the same prompt
+  hashes (8 of 8), answers (7 of 7), experts in VRAM (2,743 / 2,743 / 2,743 / 1,802) and speeds (decode 42.9 - 119.5
+  tok/s, each within 1%).
+- Lending: 1,761 MiB; to RAM 0.33 - 0.38 s (pinning the RAM 0.27 - 0.35 s, the copy 33 ms; with the expert cache on its
+  moves settle first, 23 ms), back 0.12 s (the copy 32 ms, freeing the pinned RAM 87 ms). With 2 conversations and
+  the expert cache off it costs GPU 0 one expert in VRAM (2,655 of 2,656); with 1 conversation, or the cache on,
+  none.
+- A new picture's first token, GPU (lent room) / CPU: chart, 300 image tokens 1.63 - 1.75 / 1.81 s;
+  screenshot, 275: 1.60 - 1.65 / 1.63 s; coffee, 576: 1.77 - 1.92 / 3.30 s; photo, 950: 2.11 - 2.18 / 6.17 s - about
+  1 s more than the same picture seen before (0.66 - 0.71 s for the chart: its prompt alone). The first picture after
+  a start: 3.6 - 5.2 s on the GPU.
+- RAM: the lent bytes (1.76 GB, pinned) only while the encoder runs; the encoder on the CPU: 1.0 GB at most.
+- Not tested: a VLEND the engine refuses, live (a unit test runs the server's fallback to the CPU); pictures past
+  4,096 image tokens; RDNA 3; the setup's download of the encoder's file (it was already here, its sha256 checked).
 
 ## The measured values (2026-11-21)
 
